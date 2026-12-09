@@ -1,0 +1,11 @@
+/target/
+rgs_config.toml
+*.pdb
+*.log
+*.tmp
+*.bak
+*.swp
+*~
+Thumbs.db
+.DS_Store
+/RGS-v*-windows-x64.zip
