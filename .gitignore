@@ -9,3 +9,8 @@ rgs_config.toml
 Thumbs.db
 .DS_Store
 /RGS-v*-windows-x64.zip
+/rgs-smoke*.png
+/screenshot*.png
+/screenshots/
+*.tmp.png
+*.tmp.zip

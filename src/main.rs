@@ -5,6 +5,7 @@ mod config;
 mod generator;
 mod logger;
 mod parser;
+mod theme;
 
 fn window_icon() -> eframe::egui::IconData {
     eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))

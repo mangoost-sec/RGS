@@ -115,7 +115,7 @@ kuma_template = "{field} ILIKE '%{val}%'"
 [[rules]]
 name = "Filename"
 enabled = true
-pattern = '(?i)^[^\\/:*?"<>|\x00-\x1f]+\.(?:dll|sys|msi|msp|cpl|elf|so(?:\.[0-9]+)*|ko|dylib|o|a|lib|bat|cmd|ps1|psm1|psd1|sh|bash|vbs|vbe|js|jse|wsf|wsh|py|pyc|rb|php|asp|aspx|jsp|hta|lnk|jar|class|apk|deb|rpm|rar|7z|tar|gz|tgz|bz2|xz|iso|img|docm|xlsm|pptm|txt|log|conf|cfg|ini|config|reg|dat|tmp|dmp|xml|json)$'
+pattern = '(?i)^[^\\/:*?"<>|\x00-\x1f]+\.(?:dll|sys|msi|msp|cpl|elf|so(?:\.[0-9]+)*|ko|dylib|o|a|lib|bat|cmd|ps1|psm1|psd1|sh|bash|vbs|vbe|js|jse|wsf|wsh|py|pyc|rb|php|asp|aspx|jsp|hta|lnk|jar|class|apk|deb|rpm|zip|rar|7z|tar|gz|tgz|bz2|xz|iso|img|docm|xlsm|pptm|txt|log|conf|cfg|ini|config|reg|dat|tmp|dmp|xml|json)$'
 mp_fields = "object.name, object.process.name"
 mp_template = "{field} in [{list}]"
 kuma_fields = "FileName"
@@ -124,8 +124,20 @@ kuma_template = "{field} IN ({list})"
 [[rules]]
 name = "Domain"
 enabled = true
-multi_match = false
-pattern = '(?i-u)^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9](?:[a-z0-9-]{0,57}[a-z0-9])?)\.?$'
+# Recognize common TLDs and IDNs without treating file extensions as domains.
+pattern = '''
+(?ix)^
+(?:[a-z0-9[\p{Cyrillic}&&\p{L}]](?:[a-z0-9\-[\p{Cyrillic}&&\p{L}]]{0,61}[a-z0-9[\p{Cyrillic}&&\p{L}]])?\.)+
+(?:
+    com|net|org|info|biz|name|pro|edu|gov|mil|int|arpa|onion|local
+  | io|co|me|tv|cc|ws|us|uk|de|fr|nl|eu|ru|su|by|kz|ua|uz|az|am|ge|md|pl|cz|it|es|pt|se|no|fi|dk|ch|at|be|tr|il|ae|sa
+  | in|cn|jp|kr|tw|hk|sg|au|nz|br|mx|ar|cl|za|ng
+  | xyz|top|site|online|club|shop|store|cloud|tech|app|dev|live|world|space|fun|icu|vip|win|bid|click|link|loan|work|life
+  | website|host|press|digital|network|services|solutions|systems|security|support|center|email|group|team|zone|today
+  | news|media|blog|wiki|mobi|asia|tel|aero|coop|museum|travel
+  | xn--[a-z0-9][a-z0-9-]{0,57}[a-z0-9]
+  | рф|бел|укр|онлайн|сайт|орг|рус|москва
+)\.?$'''
 mp_fields = "dst.host, src.host, dns.query, object.path, object.value, object.query, datafield1"
 mp_template = '{field} contains "{val}"'
 kuma_fields = "DestinationHostName, RequestUrl, Message"
@@ -134,7 +146,6 @@ kuma_template = "{field} ILIKE '%{val}%'"
 [[rules]]
 name = "Raw"
 enabled = false
-multi_match = true
 pattern = '.*'
 mp_fields = "body"
 mp_template = '{field} contains "{val}"'

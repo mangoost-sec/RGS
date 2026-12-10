@@ -17,12 +17,10 @@ pub struct Config {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "StoredRule")]
 pub struct Rule {
     pub name: String,
     pub enabled: bool,
-    #[serde(default)]
-    pub multi_match: bool,
     pub pattern: String,
     pub mp_fields: String,
     pub mp_template: String,
@@ -30,12 +28,40 @@ pub struct Rule {
     pub kuma_template: String,
 }
 
+// Accept the retired setting only on input, without relaxing unknown-field checks.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredRule {
+    name: String,
+    enabled: bool,
+    #[serde(default, rename = "multi_match")]
+    _legacy_multi_match: serde::de::IgnoredAny,
+    pattern: String,
+    mp_fields: String,
+    mp_template: String,
+    kuma_fields: String,
+    kuma_template: String,
+}
+
+impl From<StoredRule> for Rule {
+    fn from(rule: StoredRule) -> Self {
+        Self {
+            name: rule.name,
+            enabled: rule.enabled,
+            pattern: rule.pattern,
+            mp_fields: rule.mp_fields,
+            mp_template: rule.mp_template,
+            kuma_fields: rule.kuma_fields,
+            kuma_template: rule.kuma_template,
+        }
+    }
+}
+
 impl Rule {
     pub fn draft() -> Self {
         Self {
             name: "New rule".into(),
             enabled: false,
-            multi_match: true,
             pattern: String::new(),
             mp_fields: String::new(),
             mp_template: "{field} in [{list}]".into(),
@@ -109,25 +135,28 @@ mod tests {
     }
 
     #[test]
-    fn legacy_toml_loads_as_exclusive_and_new_rules_start_as_multi_match() {
+    fn legacy_multi_match_is_ignored_on_load_and_omitted_on_save() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(FILE_NAME);
+        let config = Config::embedded();
+        let serialized = toml::to_string_pretty(&config).unwrap();
+        for legacy_value in ["true", "false"] {
+            let legacy = serialized.replace(
+                "[[rules]]",
+                &format!("[[rules]]\nmulti_match = {legacy_value}"),
+            );
+            fs::write(&path, legacy).unwrap();
+            let loaded = Config::load(&path).unwrap();
+            assert_eq!(loaded, config);
+            loaded.save(&path).unwrap();
+            assert!(!fs::read_to_string(&path).unwrap().contains("multi_match"));
+        }
         fs::write(
             &path,
-            r#"
-[[rules]]
-name = "Legacy"
-enabled = true
-pattern = '.*'
-mp_fields = "body"
-mp_template = "{field} contains {val}"
-kuma_fields = "Raw"
-kuma_template = "{field} ILIKE '%{raw_val}%'"
-"#,
+            serialized.replace("[[rules]]", "[[rules]]\nunknown = true"),
         )
         .unwrap();
-        assert!(!Config::load(&path).unwrap().rules[0].multi_match);
-        assert!(Rule::draft().multi_match);
+        assert!(Config::load(&path).is_err());
     }
 
     #[test]

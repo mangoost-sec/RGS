@@ -88,15 +88,13 @@ pub fn analyze(input: &str, rules: &[ActiveRule]) -> Analysis {
         included: vec![Vec::new(); rules.len()],
         ..Analysis::default()
     };
-    let (multi, exclusive): (Vec<_>, Vec<_>) = rules
+    let mut enabled: Vec<_> = rules
         .iter()
         .enumerate()
         .filter(|(_, entry)| entry.rule.enabled)
-        .filter_map(|(index, entry)| Some((index, entry.regex.as_ref().ok()?)))
-        .partition(|(index, _)| rules[*index].rule.multi_match);
+        .filter_map(|(index, entry)| Some((index, entry.regex.as_ref().ok()?, HashSet::new())))
+        .collect();
     let mut seen_lines = HashSet::new();
-    // Any given value has at most one exclusive owner, regardless of where it came from.
-    let mut seen_exclusive = HashSet::new();
     let mut unchecked = Vec::new();
     for (index, original) in input.lines().flat_map(|line| line.split('\r')).enumerate() {
         result.raw += 1;
@@ -114,20 +112,20 @@ pub fn analyze(input: &str, rules: &[ActiveRule]) -> Analysis {
             result.duplicates += 1;
             Reason::DuplicateRemoved
         } else {
-            let exclusive_matches = std::iter::once(normalized.as_ref())
-                .chain(host.as_deref())
-                .filter_map(|value| {
-                    let (index, _) = exclusive.iter().find(|(_, re)| re.is_match(value))?;
-                    Some((*index, value, seen_exclusive.insert(value.to_owned())))
-                });
-            // Multi rules receive the actual input line, never the derived host.
-            let multi_matches = multi.iter().filter_map(|(index, re)| {
-                re.is_match(&normalized)
-                    .then_some((*index, normalized.as_ref(), true))
-            });
             unchecked.clear();
             let mut included = false;
-            for (index, value, first) in exclusive_matches.chain(multi_matches) {
+            for (index, regex, seen_values) in &mut enabled {
+                let index = *index;
+                // Prefer the full line within each rule. A broad regex such as `.*`
+                // keeps the URL itself rather than also adding a synthetic host.
+                let value = if regex.is_match(&normalized) {
+                    normalized.as_ref()
+                } else if let Some(host) = host.as_deref().filter(|host| regex.is_match(host)) {
+                    host
+                } else {
+                    continue;
+                };
+                let first = seen_values.insert(value.to_owned());
                 result.counts[index] += usize::from(first);
                 if rules[index].checked {
                     // A previously emitted host still covers this line.
@@ -147,8 +145,6 @@ pub fn analyze(input: &str, rules: &[ActiveRule]) -> Analysis {
                 Reason::Unrecognized
             } else {
                 result.unchecked += 1;
-                unchecked.sort_unstable();
-                unchecked.dedup();
                 Reason::CategoryUnchecked(
                     unchecked
                         .iter()
@@ -337,7 +333,7 @@ mod tests {
     }
 
     #[test]
-    fn presets_classify_full_urls_and_distinguish_processes_filenames_and_domains() {
+    fn presets_distinguish_processes_filenames_and_domains() {
         let rules = defaults();
         for entry in &rules {
             assert!(
@@ -346,12 +342,11 @@ mod tests {
                 entry.rule.name,
                 entry.regex
             );
-            assert_eq!(entry.rule.multi_match, entry.rule.name == "Raw");
             assert_eq!(entry.rule.enabled, entry.rule.name != "Raw");
         }
         for (input, normalized, category) in [
             ("evil.com", "evil.com", "Domain"),
-            ("archive.zip", "archive.zip", "Domain"),
+            ("archive.zip", "archive.zip", "Filename"),
             ("svchost.exe", "svchost.exe", "Process"),
             ("updater.SCR", "updater.SCR", "Process"),
             ("config_stealer.dll", "config_stealer.dll", "Filename"),
@@ -374,6 +369,9 @@ mod tests {
         let mut rules = defaults();
         let raw = rule_index(&rules, "Raw");
         rules[raw].rule.enabled = true;
+        let mut custom = rules[rule_index(&rules, "Domain")].rule.clone();
+        custom.name = "Also a host".into();
+        rules.push(ActiveRule::new(custom));
         let full = [
             "https://evil.example.com/path?id=1_2",
             "http://5.1.2.3:8080/beacon.exe",
@@ -386,6 +384,7 @@ mod tests {
         );
         for (category, host) in [
             ("Domain", "evil.example.com"),
+            ("Also a host", "evil.example.com"),
             ("IPv4", "5.1.2.3"),
             ("IPv6", "2001:db8::1"),
         ] {
@@ -419,6 +418,12 @@ mod tests {
         let domain = rule_index(&rules, "Domain");
         let ipv4 = rule_index(&rules, "IPv4");
         let input = "https://evil.example.com/path?id=1_2\nhttp://5.1.2.3:8080/beacon.exe\nhttps://evil.example.com/another";
+        let result = analyze(input, &rules);
+        assert_eq!(result.included[url].len(), 3);
+        assert_eq!(result.included[domain], ["evil.example.com"]);
+        assert_eq!(result.included[ipv4], ["5.1.2.3"]);
+        assert!(result.omitted.is_empty());
+
         rules[url].checked = false;
         let result = analyze(input, &rules);
         assert!(result.included[url].is_empty());
@@ -500,71 +505,88 @@ mod tests {
     }
 
     #[test]
-    fn domain_preset_is_exclusive_even_with_process_unchecked() {
-        let mut rules = defaults();
+    fn domain_preset_accepts_listed_tlds_and_rejects_file_extensions_by_regex() {
+        let rules = defaults();
         let domain = rule_index(&rules, "Domain");
-        let process = rule_index(&rules, "Process");
-        assert!(!rules[domain].rule.multi_match);
-        assert!(
-            rules[domain]
-                .regex
-                .as_ref()
-                .unwrap()
-                .is_match("svchost.exe")
-        );
-        rules[process].checked = false;
-        let result = analyze("svchost.exe", &rules);
-        assert_eq!(result.counts[process], 1);
-        assert_eq!(result.counts[domain], 0);
-        assert_eq!(
-            result.omitted[0].reason.to_string(),
-            "Category unchecked (Process)"
-        );
-    }
-
-    #[test]
-    fn multi_match_rules_work_before_and_after_the_exclusive_chain() {
-        let mut rules = defaults();
-        let mut raw = rules.pop().unwrap();
-        assert_eq!(raw.rule.name, "Raw");
-        raw.rule.enabled = true;
-        let mut other_multi = raw.rule.clone();
-        other_multi.name = "Other Multi".into();
-        rules.insert(0, raw);
-        rules.push(ActiveRule::new(other_multi));
-        let inputs = ["192.0.2.1", "svchost.exe", "sample.dll", "evil.com", "?"];
-        let result = analyze(&inputs.join("\n"), &rules);
-        assert_eq!(result.included[0], inputs);
-        assert_eq!(result.included[rules.len() - 1], inputs);
-        for (category, value) in ["IPv4", "Process", "Filename", "Domain"]
-            .into_iter()
-            .zip(inputs)
-        {
-            assert_eq!(result.included[rule_index(&rules, category)], [value]);
+        let regex = rules[domain].regex.as_ref().unwrap();
+        for (samples, matches) in [
+            (
+                [
+                    "evil.com",
+                    "evil.example.com",
+                    "c2.xyz",
+                    "test.onion",
+                    "ПРИМЕР.РФ",
+                    "xn--e1afmkfd.xn--p1ai.",
+                ],
+                true,
+            ),
+            (
+                [
+                    "svchost.exe",
+                    "config_stealer.dll",
+                    "run.ps1",
+                    "shell.php",
+                    "script.bat",
+                    "archive.zip",
+                ],
+                false,
+            ),
+        ] {
+            for sample in samples {
+                assert_eq!(regex.is_match(sample), matches, "{sample}");
+                assert_eq!(
+                    analyze(sample, &rules).counts[domain],
+                    usize::from(matches),
+                    "{sample}"
+                );
+            }
         }
-        assert_eq!(result.counts.iter().sum::<usize>(), 14);
-        assert_eq!(result.matched(), 5);
-        assert!(result.omitted.is_empty());
+        assert_eq!(
+            analyze("https://пример.рф/path", &rules).included[domain],
+            ["xn--e1afmkfd.xn--p1ai"]
+        );
     }
 
     #[test]
-    fn unchecked_exclusives_do_not_fall_through_but_multi_matches_prevent_omission() {
+    fn overlapping_rules_match_independently_of_order_and_name() {
+        let mut rules = defaults();
+        let raw = rule_index(&rules, "Raw");
+        rules[raw].rule.enabled = true;
+        let domain = rule_index(&rules, "Domain");
+        // A custom Domain regex can intentionally overlap Process and Filename.
+        rules[domain].rule.pattern = r"(?i)^sample\.(?:exe|dll)$".into();
+        rules[domain].recompile();
+        let inputs = ["192.0.2.1", "sample.exe", "sample.dll"];
+        let input = inputs.join("\n");
+        for _ in 0..2 {
+            let result = analyze(&input, &rules);
+            for (category, expected) in [
+                ("IPv4", &inputs[0..1]),
+                ("Process", &inputs[1..2]),
+                ("Filename", &inputs[2..3]),
+                ("Domain", &inputs[1..]),
+                ("Raw", inputs.as_slice()),
+            ] {
+                assert_eq!(result.included[rule_index(&rules, category)], expected);
+            }
+            assert_eq!(result.matched(), 3);
+            assert!(result.omitted.is_empty());
+            rules.reverse();
+        }
+    }
+
+    #[test]
+    fn a_checked_matching_rule_prevents_omission() {
         let mut rules = defaults();
         let ipv4 = rule_index(&rules, "IPv4");
-        let process = rule_index(&rules, "Process");
-        let domain = rule_index(&rules, "Domain");
         let raw = rule_index(&rules, "Raw");
         rules[ipv4].checked = false;
-        rules[process].checked = false;
         rules[raw].rule.enabled = true;
-        let result = analyze("192.0.2.1\nsvchost.exe\n?", &rules);
+        let result = analyze("192.0.2.1\n?", &rules);
         assert!(result.included[ipv4].is_empty());
-        assert!(result.included[process].is_empty());
         assert_eq!(result.counts[ipv4], 1);
-        assert_eq!(result.counts[process], 1);
-        assert_eq!(result.counts[domain], 0);
-        assert_eq!(result.included[raw], ["192.0.2.1", "svchost.exe", "?"]);
-        assert_eq!(result.unchecked, 0);
+        assert_eq!(result.included[raw], ["192.0.2.1", "?"]);
         assert!(result.omitted.is_empty());
 
         rules[raw].checked = false;
@@ -581,21 +603,6 @@ mod tests {
         assert_eq!(result.omitted[2].reason, Reason::DuplicateRemoved);
         rules[raw].rule.enabled = false;
         assert_eq!(analyze("?", &rules).omitted[0].reason, Reason::Unrecognized);
-
-        // Domain can claim a process name if and only if the earlier rule is skipped.
-        rules[process].rule.enabled = false;
-        assert_eq!(
-            analyze("svchost.exe", &rules).included[domain],
-            ["svchost.exe"]
-        );
-        rules[process].rule.enabled = true;
-        rules[process].rule.pattern = "(?=unsupported)".into();
-        rules[process].recompile();
-        assert!(rules[process].regex.is_err());
-        assert_eq!(
-            analyze("svchost.exe", &rules).included[domain],
-            ["svchost.exe"]
-        );
     }
 
     #[test]

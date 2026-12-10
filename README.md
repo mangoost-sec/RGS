@@ -3,25 +3,22 @@
   RequestGenerationSiem (RGS)
 </h1>
 
-<p align="center">
-  A portable Windows GUI for turning indicators of compromise (IoCs) into SIEM filters.<br>
-  Generate MaxPatrol SIEM PDQL and Kaspersky KUMA ClickHouse SQL <code>WHERE</code> conditions locally.
-</p>
+RGS is a portable Windows x64 GUI that turns indicators of compromise (IoCs) into editable `WHERE` filters for **MaxPatrol SIEM (PDQL)** and **Kaspersky KUMA (ClickHouse SQL)**. It runs locally and needs no installation.
 
 ## Features
 
-- Classify indicators with priority-ordered regex rules and independent **Multi** rules.
-- Refang and deduplicate input automatically. Match a full URL and its extracted domain or IP at the same time.
-- Edit the generated filter before copying it. **Not Included** shows skipped lines and why they were skipped.
-- Start with built-in rules or keep your own portable `rgs_config.toml` beside the executable.
+- Every enabled regex rule evaluates independently. The built-in `Domain` rule uses a list of common TLDs plus punycode and Cyrillic IDNs, so names like `svchost.exe` and `archive.zip` aren't treated as domains.
+- RGS refangs and deduplicates input automatically. A full URL and its extracted domain or IP can contribute to the same filter.
+- Use the built-in rules or save a portable `rgs_config.toml` beside `rgs.exe`. Click **?** for built-in help in Russian.
 
 ## Quick start
 
-1. Download **`rgs.exe`** from [Releases](https://github.com/mangoost-sec/RGS/releases/latest) and run it on Windows x64. No installation is required.
-2. In **Generator**, paste one indicator per line, choose a SIEM, check the categories you want, and click **Generate**. Edit or copy the output as needed.
-3. In **Configuration**, edit rule priority, regexes, fields, and templates. Use **Execution Log** to see generation totals and configuration errors.
+1. Download and run **`rgs.exe`** from [Releases](https://github.com/mangoost-sec/RGS/releases/latest).
+2. In **Generator**, paste one indicator per line, choose a SIEM, select the categories you want, and click **Generate**. Edit or copy the output. **Not Included / Unmatched** explains why input lines were skipped.
+3. In **Configuration**, edit rules, regexes, fields, and templates. Use **Test Pattern** to check an input directly against a regex, or **Reset Defaults** to switch to the current built-in rules.
+4. Open **Execution Log** to see generation totals and configuration errors.
 
-Templates use `{field}` for the current field, `{val}` for one value with explicit quotes in the template (for example, `{field} contains "{val}"` or `{field} ILIKE '%{val}%'`), and `{list}` for a comma-separated list of quoted values. If an older template relied on automatic quoting, add quotes around `{val}`.
+Templates use `{field}` for a field name (comma-separated fields are joined with `OR`), `{val}` for one value without automatic quotes (write `"{val}"` or `'%{val}%'` in the template), and `{list}` for a comma-separated list of quoted values.
 
 ## Build from source
 
