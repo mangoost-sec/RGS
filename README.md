@@ -29,3 +29,11 @@ cargo build --locked --release
 ```
 
 The executable is `target\release\rgs.exe`.
+
+## Configuration and large batches
+
+Run `rgs.exe --config "C:\path\rules.toml"` to choose another snapshot. A valid snapshot replaces the embedded rules. **Reset Defaults** changes the editor only; save explicitly. In a read-only folder use **Save As...**, then reopen with `--config`.
+
+Enabled rules must have a valid regex and both target mappings. Use one predicate per template: MP `contains "{val}"` or `in [{list}]`, KUMA `ILIKE '%{val}%'` or `IN ({list})`, each preceded by `{field} `. Bare values and arbitrary expressions are rejected. See [SPEC.md](SPEC.md) for supported comparisons, aliases and limits.
+
+Generation runs locally in the background. For large filters **Previous** and **Next** navigate editable pages; the **Copy** button copies the entire predicate. These pages are not independent queries. Split input manually if the 8 MiB local output cap or a smaller SIEM limit is reached.

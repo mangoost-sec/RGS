@@ -5,24 +5,73 @@ use url::{Host, Url};
 
 use crate::config::Rule;
 
-pub struct ActiveRule {
-    pub rule: Rule,
-    pub checked: bool,
-    pub regex: Result<Regex, String>,
-}
+use crate::{
+    MAX_RULES,
+    generator::{Mapping, Target},
+};
+use std::sync::Arc;
 
-impl ActiveRule {
+pub const MAX_INPUT: usize = 4 * 1024 * 1024;
+pub const MAX_LINE: usize = 16 * 1024;
+const MAX_ROWS: usize = 50_000;
+
+#[derive(Clone)]
+pub struct CompiledRule {
+    rule: Rule,
+    regex: Result<Arc<Regex>, String>,
+    pub(crate) mp: Result<Mapping, String>,
+    pub(crate) kuma: Result<Mapping, String>,
+}
+impl CompiledRule {
     pub fn new(rule: Rule) -> Self {
-        let regex = compile(&rule.pattern);
+        Self::update(rule, None)
+    }
+    pub fn update(rule: Rule, previous: Option<&Self>) -> Self {
+        let regex = match previous {
+            Some(old) if rule.pattern == old.rule.pattern => old.regex.clone(),
+            _ => compile(&rule.pattern).map(Arc::new),
+        };
+        let mp = Mapping::parse(Target::MaxPatrol, &rule.mp_fields, &rule.mp_template);
+        let kuma = Mapping::parse(Target::Kuma, &rule.kuma_fields, &rule.kuma_template);
         Self {
             rule,
-            checked: true,
             regex,
+            mp,
+            kuma,
         }
     }
-
-    pub fn recompile(&mut self) {
-        self.regex = compile(&self.rule.pattern);
+    pub fn rule(&self) -> &Rule {
+        &self.rule
+    }
+    pub fn test(&self, sample: &str) -> Result<bool, &str> {
+        if sample.len() > MAX_LINE {
+            return Err("Sample exceeds 16 KiB");
+        }
+        self.regex
+            .as_ref()
+            .map(|r| r.is_match(sample))
+            .map_err(String::as_str)
+    }
+    pub fn error(&self) -> Option<&str> {
+        self.regex
+            .as_ref()
+            .err()
+            .or_else(|| self.mp.as_ref().err())
+            .or_else(|| self.kuma.as_ref().err())
+            .map(String::as_str)
+    }
+}
+#[derive(Clone)]
+pub struct Selection {
+    pub compiled: Arc<CompiledRule>,
+    pub checked: bool,
+}
+impl Selection {
+    pub fn new(compiled: CompiledRule, checked: bool) -> Self {
+        Self {
+            compiled: Arc::new(compiled),
+            checked,
+        }
     }
 }
 
@@ -30,7 +79,14 @@ fn compile(pattern: &str) -> Result<Regex, String> {
     if pattern.trim().is_empty() {
         return Err("Regex is empty.".into());
     }
-    Regex::new(pattern).map_err(|error| error.to_string())
+    if pattern.len() > 8192 {
+        return Err("Regex exceeds 8 KiB".into());
+    }
+    regex::RegexBuilder::new(pattern)
+        .size_limit(1024 * 1024)
+        .dfa_size_limit(256 * 1024)
+        .build()
+        .map_err(|error| error.to_string())
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -56,6 +112,7 @@ pub struct Omitted {
     pub line: usize,
     pub original: String,
     pub normalized: Option<String>,
+    pub host: Option<String>,
     pub reason: Reason,
 }
 
@@ -68,11 +125,26 @@ pub struct Analysis {
     pub unrecognized: usize,
     pub unchecked: usize,
     pub counts: Vec<usize>,
-    pub included: Vec<Vec<String>>,
+    pub(crate) rules: Vec<Arc<CompiledRule>>,
+    pub(crate) included: Vec<Vec<String>>,
+    pub warnings: Vec<String>,
+    pub invalid: Vec<String>,
     pub omitted: Vec<Omitted>,
 }
 
 impl Analysis {
+    pub fn covered(&self) -> usize {
+        self.matched() - self.unchecked
+    }
+    pub fn emitted(&self) -> usize {
+        self.included.iter().map(Vec::len).sum()
+    }
+    pub fn values(&self) -> impl Iterator<Item = (&Rule, &[String])> {
+        self.rules
+            .iter()
+            .zip(&self.included)
+            .map(|(r, v)| (&r.rule, v.as_slice()))
+    }
     pub fn unique(&self) -> usize {
         self.raw - self.blank - self.duplicates
     }
@@ -82,26 +154,82 @@ impl Analysis {
     }
 }
 
-pub fn analyze(input: &str, rules: &[ActiveRule]) -> Analysis {
+pub fn analyze(
+    input: &str,
+    rules: &[Selection],
+    cancelled: impl Fn() -> bool,
+) -> Result<Analysis, String> {
+    if input.len() > MAX_INPUT || rules.len() > MAX_RULES {
+        return Err("Maximum input: 4 MiB and 64 rules".into());
+    }
+    let mut budget = 32 * 1024 * 1024usize;
     let mut result = Analysis {
+        rules: rules.iter().map(|r| r.compiled.clone()).collect(),
         counts: vec![0; rules.len()],
         included: vec![Vec::new(); rules.len()],
         ..Analysis::default()
     };
+    for (i, entry) in rules.iter().enumerate() {
+        if entry.compiled.rule.enabled
+            && let Some(error) = entry.compiled.error()
+        {
+            result.invalid.push(format!(
+                "Rule #{} ({}): {error}",
+                i + 1,
+                entry.compiled.rule.display_name()
+            ));
+        }
+    }
     let mut enabled: Vec<_> = rules
         .iter()
         .enumerate()
-        .filter(|(_, entry)| entry.rule.enabled)
-        .filter_map(|(index, entry)| Some((index, entry.regex.as_ref().ok()?, HashSet::new())))
+        .filter(|(_, entry)| entry.compiled.rule.enabled)
+        .filter_map(|(index, entry)| {
+            Some((index, entry.compiled.regex.as_ref().ok()?, HashSet::new()))
+        })
         .collect();
     let mut seen_lines = HashSet::new();
     let mut unchecked = Vec::new();
-    for (index, original) in input.lines().flat_map(|line| line.split('\r')).enumerate() {
+    for (index, original) in input
+        .split_inclusive(['\r', '\n'])
+        .filter_map({
+            let mut cr = false;
+            move |part| {
+                let skip = cr && part == "\n";
+                cr = part.ends_with('\r');
+                (!skip).then(|| part.trim_end_matches(['\r', '\n']))
+            }
+        })
+        .enumerate()
+    {
         result.raw += 1;
-        let trimmed = original.trim();
+        if index % 64 == 0 && cancelled() {
+            return Err("Cancelled".into());
+        }
+        if result.raw > MAX_ROWS || original.len() > MAX_LINE {
+            return Err(format!(
+                "Line {}: maximum 50,000 lines, 16 KiB per line",
+                result.raw
+            ));
+        }
+        let line = if index == 0 {
+            original.strip_prefix('\u{feff}').unwrap_or(original)
+        } else {
+            original
+        };
+        let trimmed = line.trim();
         if trimmed.is_empty() {
             result.blank += 1;
             continue;
+        }
+        if trimmed.chars().any(|c| c.is_control() && c != '\t') {
+            return Err(format!("Line {}: unsupported control character", index + 1));
+        }
+        if trimmed.ends_with([',', ';', '!', ')']) && result.warnings.len() < 3 {
+            result.warnings.push(format!(
+                "Line {}: trailing punctuation preserved",
+                index + 1
+            ));
         }
         let refanged = refang(trimmed);
         result.refanged += usize::from(refanged != trimmed);
@@ -125,7 +253,13 @@ pub fn analyze(input: &str, rules: &[ActiveRule]) -> Analysis {
                 } else {
                     continue;
                 };
-                let first = seen_values.insert(value.to_owned());
+                let first = !seen_values.contains(value);
+                if first {
+                    budget = budget
+                        .checked_sub(value.len() + 64)
+                        .ok_or("Match budget exceeded; split input")?;
+                    seen_values.insert(value.to_owned());
+                }
                 result.counts[index] += usize::from(first);
                 if rules[index].checked {
                     // A previously emitted host still covers this line.
@@ -133,7 +267,7 @@ pub fn analyze(input: &str, rules: &[ActiveRule]) -> Analysis {
                     if first {
                         result.included[index].push(value.to_owned());
                     }
-                } else {
+                } else if !included {
                     unchecked.push(index);
                 }
             }
@@ -145,10 +279,15 @@ pub fn analyze(input: &str, rules: &[ActiveRule]) -> Analysis {
                 Reason::Unrecognized
             } else {
                 result.unchecked += 1;
+                for &i in &unchecked {
+                    budget = budget
+                        .checked_sub(rules[i].compiled.rule.name.len() + 32)
+                        .ok_or("Report budget exceeded; split input")?;
+                }
                 Reason::CategoryUnchecked(
                     unchecked
                         .iter()
-                        .map(|&index| rules[index].rule.display_name().into())
+                        .map(|&index| rules[index].compiled.rule.display_name().into())
                         .collect(),
                 )
             }
@@ -156,11 +295,12 @@ pub fn analyze(input: &str, rules: &[ActiveRule]) -> Analysis {
         result.omitted.push(Omitted {
             line: index + 1,
             original: original.into(),
-            normalized: host.or_else(|| (normalized != original).then(|| normalized.into_owned())),
+            host,
+            normalized: (normalized != original).then(|| normalized.into_owned()),
             reason,
         });
     }
-    result
+    Ok(result)
 }
 
 fn extract_url_host(value: &str) -> Option<String> {
@@ -255,18 +395,30 @@ mod tests {
     use super::*;
     use crate::config::Config;
 
-    fn defaults() -> Vec<ActiveRule> {
+    fn selected(rule: Rule) -> Selection {
+        Selection::new(CompiledRule::new(rule), true)
+    }
+    fn enable(entry: &mut Selection, enabled: bool) {
+        let mut rule = entry.compiled.rule.clone();
+        rule.enabled = enabled;
+        *entry = selected(rule);
+    }
+    fn analyze(input: &str, rules: &[Selection]) -> Analysis {
+        super::analyze(input, rules, || false).unwrap()
+    }
+    fn defaults() -> Vec<Selection> {
         Config::embedded()
+            .unwrap()
             .rules
             .into_iter()
-            .map(ActiveRule::new)
+            .map(selected)
             .collect()
     }
 
-    fn rule_index(rules: &[ActiveRule], name: &str) -> usize {
+    fn rule_index(rules: &[Selection], name: &str) -> usize {
         rules
             .iter()
-            .position(|entry| entry.rule.name == name)
+            .position(|entry| entry.compiled.rule.name == name)
             .unwrap()
     }
 
@@ -337,12 +489,15 @@ mod tests {
         let rules = defaults();
         for entry in &rules {
             assert!(
-                entry.regex.is_ok(),
+                entry.compiled.regex.is_ok(),
                 "{}: {:?}",
-                entry.rule.name,
-                entry.regex
+                entry.compiled.rule.name,
+                entry.compiled.regex
             );
-            assert_eq!(entry.rule.enabled, entry.rule.name != "Raw");
+            assert_eq!(
+                entry.compiled.rule.enabled,
+                entry.compiled.rule.name != "Raw"
+            );
         }
         for (input, normalized, category) in [
             ("evil.com", "evil.com", "Domain"),
@@ -368,10 +523,10 @@ mod tests {
     fn urls_match_full_and_host_without_synthetic_raw_or_duplicate_rule_values() {
         let mut rules = defaults();
         let raw = rule_index(&rules, "Raw");
-        rules[raw].rule.enabled = true;
-        let mut custom = rules[rule_index(&rules, "Domain")].rule.clone();
+        enable(&mut rules[raw], true);
+        let mut custom = rules[rule_index(&rules, "Domain")].compiled.rule.clone();
         custom.name = "Also a host".into();
-        rules.push(ActiveRule::new(custom));
+        rules.push(selected(custom));
         let full = [
             "https://evil.example.com/path?id=1_2",
             "http://5.1.2.3:8080/beacon.exe",
@@ -500,7 +655,11 @@ mod tests {
         let result = analyze(original, &rules);
         let row = &result.omitted[0];
         assert_eq!(row.original, original);
-        assert_eq!(row.normalized.as_deref(), Some("example.org"));
+        assert_eq!(row.host.as_deref(), Some("example.org"));
+        assert_eq!(
+            row.normalized.as_deref(),
+            Some("http://EXAMPLE.org:80/index.html")
+        );
         assert_eq!(row.reason.to_string(), "Category unchecked (URL, Domain)");
     }
 
@@ -508,7 +667,7 @@ mod tests {
     fn domain_preset_accepts_listed_tlds_and_rejects_file_extensions_by_regex() {
         let rules = defaults();
         let domain = rule_index(&rules, "Domain");
-        let regex = rules[domain].regex.as_ref().unwrap();
+        let regex = rules[domain].compiled.regex.as_ref().unwrap();
         for (samples, matches) in [
             (
                 [
@@ -552,11 +711,12 @@ mod tests {
     fn overlapping_rules_match_independently_of_order_and_name() {
         let mut rules = defaults();
         let raw = rule_index(&rules, "Raw");
-        rules[raw].rule.enabled = true;
+        enable(&mut rules[raw], true);
         let domain = rule_index(&rules, "Domain");
         // A custom Domain regex can intentionally overlap Process and Filename.
-        rules[domain].rule.pattern = r"(?i)^sample\.(?:exe|dll)$".into();
-        rules[domain].recompile();
+        let mut rule = rules[domain].compiled.rule.clone();
+        rule.pattern = r"(?i)^sample\.(?:exe|dll)$".into();
+        rules[domain] = selected(rule);
         let inputs = ["192.0.2.1", "sample.exe", "sample.dll"];
         let input = inputs.join("\n");
         for _ in 0..2 {
@@ -582,7 +742,7 @@ mod tests {
         let ipv4 = rule_index(&rules, "IPv4");
         let raw = rule_index(&rules, "Raw");
         rules[ipv4].checked = false;
-        rules[raw].rule.enabled = true;
+        enable(&mut rules[raw], true);
         let result = analyze("192.0.2.1\n?", &rules);
         assert!(result.included[ipv4].is_empty());
         assert_eq!(result.counts[ipv4], 1);
@@ -601,7 +761,7 @@ mod tests {
             "Category unchecked (Raw)"
         );
         assert_eq!(result.omitted[2].reason, Reason::DuplicateRemoved);
-        rules[raw].rule.enabled = false;
+        enable(&mut rules[raw], false);
         assert_eq!(analyze("?", &rules).omitted[0].reason, Reason::Unrecognized);
     }
 
@@ -609,7 +769,7 @@ mod tests {
     fn hex_hashes_deduplicate_in_lowercase_without_changing_other_indicators() {
         let mut rules = defaults();
         let raw = rule_index(&rules, "Raw");
-        rules[raw].rule.enabled = true;
+        enable(&mut rules[raw], true);
         for (category, len) in [("MD5", 32), ("SHA1", 40), ("SHA256", 64)] {
             let mixed = "aB09".repeat(len / 4);
             let lower = mixed.to_ascii_lowercase();
@@ -629,7 +789,7 @@ mod tests {
     #[test]
     fn ip_regexes_validate_boundaries_and_standard_ipv6() {
         let rules = defaults();
-        let v4 = rules[1].regex.as_ref().unwrap();
+        let v4 = rules[1].compiled.regex.as_ref().unwrap();
         for candidate in [
             "0.0.0.0",
             "255.255.255.255",
@@ -643,7 +803,7 @@ mod tests {
                 "{candidate}"
             );
         }
-        let v6 = rules[2].regex.as_ref().unwrap();
+        let v6 = rules[2].compiled.regex.as_ref().unwrap();
         for candidate in [
             "::",
             "::A",

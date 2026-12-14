@@ -1,0 +1,13 @@
+https://example.org/a_b
+192.0.2.1
+2001:db8::1
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+cccccccccccccccccccccccccccccccc
+a_b@example.org
+C:\Temp\o'ne_il%25.exe
+/tmp/Ёж
+sample.exe
+archive.zip
+example.org
+unknown?

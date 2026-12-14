@@ -1,0 +1,60 @@
+(
+  RequestUrl ILIKE '%https://example.org/a\\_b%'
+)
+OR (
+  SourceAddress IN ('192.0.2.1')
+  OR DestinationAddress IN ('192.0.2.1')
+  OR SourceTranslatedAddress IN ('192.0.2.1')
+  OR DestinationTranslatedAddress IN ('192.0.2.1')
+)
+OR (
+  SourceAddress IN ('2001:db8::1')
+  OR DestinationAddress IN ('2001:db8::1')
+  OR SourceTranslatedAddress IN ('2001:db8::1')
+  OR DestinationTranslatedAddress IN ('2001:db8::1')
+)
+OR (
+  FileHash IN ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
+  OR OldFileHash IN ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
+)
+OR (
+  FileHash IN ('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')
+  OR OldFileHash IN ('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')
+)
+OR (
+  FileHash IN ('cccccccccccccccccccccccccccccccc')
+  OR OldFileHash IN ('cccccccccccccccccccccccccccccccc')
+)
+OR (
+  FilePath ILIKE '%a\\_b@example.org%'
+  OR DestinationUserName ILIKE '%a\\_b@example.org%'
+  OR SourceUserName ILIKE '%a\\_b@example.org%'
+)
+OR (
+  DestinationProcessName ILIKE '%C:\\\\Temp\\\\o\'ne\\_il\\%25.exe%'
+  OR SourceProcessName ILIKE '%C:\\\\Temp\\\\o\'ne\\_il\\%25.exe%'
+  OR DeviceCustomString4 ILIKE '%C:\\\\Temp\\\\o\'ne\\_il\\%25.exe%'
+  OR FilePath ILIKE '%C:\\\\Temp\\\\o\'ne\\_il\\%25.exe%'
+)
+OR (
+  DestinationProcessName ILIKE '%/tmp/Ёж%'
+  OR SourceProcessName ILIKE '%/tmp/Ёж%'
+  OR DeviceCustomString4 ILIKE '%/tmp/Ёж%'
+  OR FilePath ILIKE '%/tmp/Ёж%'
+)
+OR (
+  DestinationProcessName ILIKE '%sample.exe%'
+  OR SourceProcessName ILIKE '%sample.exe%'
+  OR DeviceCustomString4 ILIKE '%sample.exe%'
+)
+OR (
+  FileName IN ('archive.zip')
+)
+OR (
+  DestinationHostName ILIKE '%example.org%'
+  OR RequestUrl ILIKE '%example.org%'
+  OR Message ILIKE '%example.org%'
+)
+OR (
+  Raw ILIKE '%unknown?%'
+)

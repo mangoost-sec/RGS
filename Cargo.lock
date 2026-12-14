@@ -1886,12 +1886,10 @@ dependencies = [
  "chrono",
  "eframe",
  "egui_extras",
- "regex",
  "rfd",
- "serde",
+ "rgs-core",
  "tempfile",
  "toml",
- "url",
  "winresource",
 ]
 
@@ -1916,6 +1914,16 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-sys",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "rgs-core"
+version = "1.1.0"
+dependencies = [
+ "regex",
+ "serde",
+ "toml",
+ "url",
 ]
 
 [[package]]

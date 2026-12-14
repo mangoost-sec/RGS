@@ -7,13 +7,14 @@ use eframe::egui::{self, Button, Frame, Layout, Panel, RichText, ScrollArea, Tex
 use egui_extras::{Column, TableBuilder};
 
 use crate::{
-    config::{self, Config, Rule},
-    generator::{self, Target},
+    config,
     logger::Log,
-    parser::{self, ActiveRule, Analysis},
+    session::{ActiveRule, OutputPages, Session},
     theme::{self, Action, Edge},
+    worker::{Job, Worker},
 };
 
+use rgs_core::{Analysis, Config, MAX_RULES, Rule, Target};
 const REGEX_MIN_HEIGHT: f32 = 72.0;
 const REGEX_MAX_HEIGHT: f32 = 600.0;
 const REGEX_RESIZE_ID: &str = "selected_regex_resize";
@@ -26,12 +27,27 @@ enum Tab {
     Log,
 }
 
+enum FileResult {
+    Load(PathBuf, Result<(Config, Vec<ActiveRule>, Log), String>),
+    Save(PathBuf, bool, Result<Config, String>),
+}
+
 pub struct App {
+    file_task: Option<std::thread::JoinHandle<FileResult>>,
+    ctx: egui::Context,
+    session: Session,
+    worker: Worker,
+    preview_at: Option<Instant>,
+    generating: bool,
+    defaults: Config,
+    embedded: bool,
+    save_hint: Option<String>,
     tab: Tab,
     show_help: bool,
     target: Target,
     input: String,
     output: String,
+    pages: OutputPages,
     last_generated: String,
     analysis: Analysis,
     analysis_dirty: bool,
@@ -60,44 +76,74 @@ impl App {
         let mut log = Log::default();
         let mut config_error = None;
         let mut save_blocked = false;
+        let defaults = Config::embedded().unwrap_or_else(|error| {
+            config_error = Some(format!("Embedded defaults unavailable: {error}"));
+            Config { rules: Vec::new() }
+        });
+        let mut embedded = false;
+        let args: Vec<_> = args.into_iter().collect();
+        let explicit = !args.is_empty();
         let config_path = config::startup_path(args).unwrap_or_else(|error| {
             log.push(&error);
             config_error = Some(error.to_string());
-            config::startup_path([]).unwrap_or_else(|_| PathBuf::from(config::FILE_NAME))
+            save_blocked = true;
+            PathBuf::new()
         });
-        let saved_config = match Config::load(&config_path) {
-            Ok(config) => {
-                log.push(format!("Loaded configuration: {}", config_path.display()));
-                config
-            }
-            Err(error) => {
-                let missing = error
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound);
-                if missing {
-                    log.push(format!(
-                        "Configuration not found: {}",
-                        config_path.display()
-                    ));
-                } else {
-                    let message = format!("Could not load {}: {error}", config_path.display());
-                    log.push(&message);
-                    config_error = Some(format!(
-                        "{message} Use Save As to save the embedded defaults."
-                    ));
-                    save_blocked = true;
+        let saved_config = if config_path.as_os_str().is_empty() {
+            embedded = true;
+            defaults.clone()
+        } else {
+            match config::load(&config_path) {
+                Ok(config) => {
+                    log.push(format!("Loaded configuration: {}", config_path.display()));
+                    config
                 }
-                log.push("Using embedded defaults.");
-                Config::embedded()
+                Err(error) => {
+                    let missing = error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+                    if missing {
+                        if explicit {
+                            config_error = Some(format!(
+                                "Requested config not found: {}. Using embedded defaults.",
+                                config_path.display()
+                            ));
+                        }
+                        log.push(format!(
+                            "Configuration not found: {}",
+                            config_path.display()
+                        ));
+                    } else {
+                        let message = format!("Could not load {}: {error}", config_path.display());
+                        log.push(&message);
+                        config_error = Some(format!(
+                            "{message} Use Save As to save the embedded defaults."
+                        ));
+                        save_blocked = true;
+                    }
+                    log.push("Using embedded defaults.");
+                    embedded = true;
+                    defaults.clone()
+                }
             }
         };
-        let rules = compile_rules(&saved_config, &mut log);
+        let rules = editor_rules(&saved_config, &mut log);
         Self {
+            file_task: None,
+            ctx: ctx.clone(),
+            worker: Worker::new(ctx.clone()),
+            session: Session::default(),
+            preview_at: None,
+            generating: false,
+            defaults,
+            embedded,
+            save_hint: None,
             tab: Tab::Generator,
             show_help: false,
             target: Target::MaxPatrol,
             input: String::new(),
             output: String::new(),
+            pages: OutputPages::default(),
             last_generated: String::new(),
             analysis: Analysis::default(),
             analysis_dirty: true,
@@ -119,36 +165,140 @@ impl App {
 
     fn refresh_analysis(&mut self) {
         if self.analysis_dirty {
-            self.analysis = parser::analyze(&self.input, &self.rules);
             self.analysis_dirty = false;
+            self.session.source += 1;
+            self.worker.invalidate(self.session.source);
+            self.generating = false;
+            self.copied_until = None;
+            self.generation_error = None;
+            self.analysis = Analysis::default();
+            self.preview_at = Some(Instant::now() + Duration::from_millis(150));
+        }
+        if let Some(at) = self.preview_at {
+            if Instant::now() >= at {
+                self.submit(false)
+            } else {
+                self.ctx
+                    .request_repaint_after(at.saturating_duration_since(Instant::now()));
+            }
+        }
+        if !self.worker.busy {
+            return;
+        }
+        self.ctx.request_repaint_after(Duration::from_millis(20));
+        match self.worker.poll() {
+            Ok(Some(report))
+                if report.source == self.session.source
+                    && report.output.is_some() == self.generating =>
+            {
+                self.worker.busy = false;
+                self.generating = false;
+                for (entry, selection) in self.rules.iter_mut().zip(report.rules) {
+                    if entry.compiled.error() != selection.compiled.error()
+                        && let Some(error) = selection.compiled.error()
+                    {
+                        self.log
+                            .push(format!("{}: {error}", entry.rule.display_name()));
+                    }
+                    entry.compiled = selection.compiled;
+                }
+                match report.analysis {
+                    Ok(a) => self.analysis = a,
+                    Err(e) => {
+                        self.analysis = Analysis::default();
+                        self.generation_error = Some(e);
+                    }
+                }
+                if let Some(output) = report.output {
+                    if self.session.accepts(report.source, report.edits) {
+                        self.finish_generation(output)
+                    } else {
+                        self.session.failed = true;
+                        self.generation_error =
+                            Some("Generation discarded: output was edited.".into());
+                        self.log.push("Generation discarded: output was edited.");
+                    }
+                }
+            }
+            Err(e) => {
+                self.worker.busy = false;
+                self.generating = false;
+                self.session.failed = true;
+                self.generation_error = Some(e);
+            }
+            _ => {}
         }
     }
-
+    fn submit(&mut self, generate: bool) {
+        self.preview_at = None;
+        if self.input.len() > rgs_core::MAX_INPUT {
+            self.generation_error =
+                Some("Input exceeds 4 MiB; split it into smaller batches.".into());
+            if generate {
+                self.session.failed = true;
+                self.log.push("Generation blocked: input exceeds 4 MiB.");
+            }
+            return;
+        }
+        self.generating = generate;
+        self.worker.submit(Job {
+            source: self.session.source,
+            edits: self.session.edits,
+            input: self.input.clone(),
+            rules: self.rules.clone(),
+            generate: generate.then_some(self.target),
+        });
+        self.ctx.request_repaint();
+    }
     fn generate(&mut self) {
         self.refresh_analysis();
-        let result = generator::generate(self.target, &self.rules, &self.analysis);
-        let analysis = &self.analysis;
-        let breakdown = self
-            .rules
-            .iter()
-            .zip(&analysis.counts)
-            .filter(|(entry, _)| entry.rule.enabled)
-            .map(|(entry, count)| format!("{}: {count}", entry.rule.display_name()))
-            .collect::<Vec<_>>()
-            .join(", ");
+        if !self.generating {
+            self.submit(true);
+        }
+    }
+    fn finish_generation(&mut self, result: Result<String, String>) {
+        let a = &self.analysis;
+        let emitted = if result.is_ok() { a.emitted() } else { 0 };
+        let status = match &result {
+            Err(_) => "Generation failed",
+            Ok(out) if out.is_empty() => "No filter",
+            Ok(_) => "Generated",
+        };
         self.log.push(format!(
-            "{} {} — {} raw, {} blank, {} duplicate, {} refanged, {} matched, {} omitted ({} unchecked, {} unrecognized).{}",
-            if result.is_ok() { "Generated" } else { "Generation failed for" },
-            self.target, analysis.raw, analysis.blank, analysis.duplicates, analysis.refanged,
-            analysis.matched(), analysis.omitted.len(), analysis.unchecked, analysis.unrecognized,
-            if breakdown.is_empty() { String::new() } else { format!(" Matches: {breakdown}") },
+            "{status} ({}) — {} raw, {} blank, {} refanged, {} matched, {} covered, \
+             {emitted} emitted values, {} omitted ({} duplicate, {} unchecked, {} unrecognized).",
+            self.target,
+            a.raw,
+            a.blank,
+            a.refanged,
+            a.matched(),
+            a.covered(),
+            a.omitted.len(),
+            a.duplicates,
+            a.unchecked,
+            a.unrecognized,
         ));
+        for ((rule, values), count) in a.values().zip(&a.counts) {
+            if rule.enabled && *count > 0 {
+                self.log.push(format!(
+                    "{}: {count} matched values, {} selected",
+                    rule.display_name(),
+                    values.len()
+                ));
+            }
+        }
+        for warning in &a.warnings {
+            self.log.push(warning);
+        }
+        self.session.failed = result.is_err();
+        self.copied_until = None;
         match result {
             Ok(output) => {
                 self.output = output;
+                self.pages.reset(&self.output);
                 self.last_generated.clone_from(&self.output);
+                self.session.generated = Some((self.session.source, self.target));
                 self.generation_error = None;
-                self.copied_until = None;
             }
             Err(error) => {
                 self.log.push(&error);
@@ -156,7 +306,6 @@ impl App {
             }
         }
     }
-
     fn set_enabled_checks(&mut self, checked: bool) {
         for entry in &mut self.rules {
             if entry.rule.enabled && entry.checked != checked {
@@ -166,16 +315,57 @@ impl App {
         }
     }
 
+    fn generator_status(&self, ui: &mut Ui) {
+        ui.horizontal_wrapped(|ui| {
+            let source = if self.embedded {
+                "Embedded defaults".to_owned()
+            } else {
+                self.config_path.display().to_string()
+            };
+            ui.weak(if self.config_modified() {
+                format!("{source} · Unsaved changes")
+            } else {
+                source
+            });
+            if self.worker.busy || self.preview_at.is_some() {
+                ui.weak("Updating…");
+            }
+            if self.session.stale() && !self.output.is_empty() {
+                ui.colored_label(theme::WARNING, "Stale filter — regenerate before copying");
+            }
+            if self.output.len() > 256 * 1024 {
+                ui.colored_label(theme::WARNING, "Large filter — verify SIEM query limits.");
+            }
+        });
+        for error in [self.config_error.as_ref(), self.generation_error.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            error_label(ui, error);
+        }
+        if let Some(error) = self.analysis.invalid.first() {
+            error_label(ui, &format!("Incomplete preview: {error}"));
+        }
+        if let Some(warning) = self.analysis.warnings.first() {
+            ui.colored_label(theme::WARNING, warning);
+        }
+    }
     fn generator_ui(&mut self, ui: &mut Ui) {
         self.refresh_analysis();
         theme::surface().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.weak("SIEM");
+                let before = self.target;
                 siem_picker(ui, &mut self.target);
+                if before != self.target {
+                    self.analysis_dirty = true;
+                    self.refresh_analysis();
+                }
                 ui.separator();
+                let label = if self.generating { "Working…" } else { "Generate" };
                 if Action::Primary
-                    .add(ui, Button::new("Generate").min_size(egui::vec2(88.0, 0.0)))
+                    .add(ui, Button::new(label).min_size(egui::vec2(88.0, 0.0)))
                     .clicked()
                 {
                     self.generate();
@@ -193,6 +383,12 @@ impl App {
                         .add(ui, Button::new(label).min_size(egui::vec2(68.0, 0.0)))
                         .clicked()
                     {
+                        if self.session.stale() && !confirm(
+                            "Stale filter",
+                            "The previous filter may use a different input, configuration or SIEM. Copy anyway?",
+                        ) {
+                            return;
+                        }
                         ui.ctx().copy_text(self.output.clone());
                         self.copied_until = Some(Instant::now() + Duration::from_secs(2));
                         ui.ctx().request_repaint_after(Duration::from_secs(2));
@@ -210,7 +406,10 @@ impl App {
                         {
                             self.input.clear();
                             self.output.clear();
+                            self.pages.reset("");
                             self.last_generated.clear();
+                            self.session.generated = None;
+                            self.session.failed = false;
                             self.generation_error = None;
                             self.copied_until = None;
                             self.analysis_dirty = true;
@@ -218,9 +417,7 @@ impl App {
                     },
                 );
             });
-            if let Some(error) = &self.generation_error {
-                ui.colored_label(theme::ERROR, error);
-            }
+            self.generator_status(ui);
             ui.separator();
             self.refresh_analysis();
             ScrollArea::vertical()
@@ -245,7 +442,8 @@ impl App {
                         {
                             self.set_enabled_checks(false);
                         }
-                        for (entry, &count) in self.rules.iter_mut().zip(&self.analysis.counts) {
+                        for (i, entry) in self.rules.iter_mut().enumerate() {
+                            let count = self.analysis.counts.get(i).copied().unwrap_or(0);
                             if entry.rule.enabled {
                                 self.analysis_dirty |= rule_chip(ui, entry, count);
                             }
@@ -306,13 +504,16 @@ impl App {
                             }
                         });
                     }
-                    if editor(
-                        ui,
-                        "output_editor",
-                        &mut self.output,
-                        "Generate a filter, or edit it here.",
-                    ) {
+                    if self.pages.show(ui, &mut self.output, |ui, text| {
+                        editor(
+                            ui,
+                            "output_editor",
+                            text,
+                            "Generate a filter, or edit it here.",
+                        )
+                    }) {
                         self.copied_until = None;
+                        self.session.edits += 1;
                     }
                 });
             });
@@ -327,7 +528,7 @@ impl App {
         let panel = if expanded {
             Panel::bottom("diagnostics_expanded")
                 .resizable(true)
-                .default_size(184.0)
+                .default_size((ui.available_height() * 0.42).clamp(96.0, 184.0))
                 .size_range(96.0..=(ui.available_height() - 112.0).max(96.0))
         } else {
             Panel::bottom("diagnostics_collapsed").exact_size(42.0)
@@ -406,8 +607,8 @@ impl App {
                     .max_scroll_height(body_height)
                     .column(Column::exact(line_width))
                     .columns(
-                        Column::initial(text_width * 0.32).at_least(90.0).clip(true),
-                        2,
+                        Column::initial(text_width * 0.23).at_least(90.0).clip(true),
+                        3,
                     )
                     .column(
                         Column::initial(text_width * 0.36)
@@ -415,7 +616,7 @@ impl App {
                             .clip(true),
                     )
                     .header(20.0, |mut row| {
-                        for heading in ["Line", "Original", "Normalized", "Reason"] {
+                        for heading in ["Line", "Original", "Normalized", "Host", "Reason"] {
                             row.col(|ui| {
                                 ui.strong(heading);
                             });
@@ -430,6 +631,7 @@ impl App {
                             for text in [
                                 omitted.original.as_str(),
                                 omitted.normalized.as_deref().unwrap_or(""),
+                                omitted.host.as_deref().unwrap_or(""),
                             ] {
                                 row.col(|ui| {
                                     ui.add(
@@ -446,39 +648,112 @@ impl App {
     }
 
     fn load_config(&mut self, path: PathBuf) {
-        match Config::load(&path) {
-            Ok(config) => {
+        self.file_task = Some(std::thread::spawn(move || {
+            let result = config::load(&path)
+                .map(|config| {
+                    let mut log = Log::default();
+                    let rules = editor_rules(&config, &mut log);
+                    (config, rules, log)
+                })
+                .map_err(|e| e.to_string());
+            FileResult::Load(path, result)
+        }));
+        self.ctx.request_repaint();
+    }
+
+    fn poll_files(&mut self) {
+        let Some(task) = self.file_task.as_ref() else {
+            return;
+        };
+        if !task.is_finished() {
+            self.ctx.request_repaint_after(Duration::from_millis(50));
+            return;
+        }
+        let Some(task) = self.file_task.take() else {
+            return;
+        };
+        match task.join() {
+            Err(_) => self.report_config_error("Configuration task stopped unexpectedly".into()),
+            Ok(FileResult::Save(path, retry, result)) => self.finish_save(path, retry, result),
+            Ok(FileResult::Load(path, Ok((config, rules, log)))) => {
                 self.log
                     .push(format!("Loaded configuration: {}", path.display()));
-                self.rules = compile_rules(&config, &mut self.log);
+                self.rules = rules;
+                if !log.text().is_empty() {
+                    self.log.push(log.text());
+                }
                 self.select_rule(None);
                 self.saved_config = config;
+                self.embedded = false;
+                self.save_hint = None;
                 self.config_path = path;
                 self.analysis_dirty = true;
                 self.config_error = None;
                 self.save_blocked = false;
             }
-            Err(error) => {
+            Ok(FileResult::Load(path, Err(error))) => {
                 self.report_config_error(format!("Could not load {}: {error}", path.display()))
             }
         }
     }
 
-    fn save_config(&mut self, path: PathBuf) {
+    fn save_as(&mut self) {
+        if let Some(path) = config_dialog(&self.config_path)
+            .set_file_name(config::FILE_NAME)
+            .save_file()
+        {
+            self.save_config(path, false);
+        }
+    }
+    fn save_config(&mut self, path: PathBuf, offer_retry: bool) {
+        if self.rules.iter().any(|entry| {
+            entry.rule.enabled
+                && (entry.rule != *entry.compiled.rule() || entry.compiled.error().is_some())
+        }) {
+            self.report_config_error(
+                "Wait for validation or fix invalid enabled rules before saving.".into(),
+            );
+            return;
+        }
         let config = Config {
             rules: self.rules.iter().map(|entry| entry.rule.clone()).collect(),
         };
-        match config.save(&path) {
-            Ok(()) => {
+        self.file_task = Some(std::thread::spawn(move || {
+            let result = config::save(&config, &path)
+                .map(|()| config)
+                .map_err(|e| e.to_string());
+            FileResult::Save(path, offer_retry, result)
+        }));
+        self.ctx.request_repaint();
+    }
+    fn finish_save(&mut self, path: PathBuf, offer_retry: bool, result: Result<Config, String>) {
+        match result {
+            Ok(config) => {
                 self.log
                     .push(format!("Saved configuration: {}", path.display()));
                 self.saved_config = config;
+                self.embedded = false;
+                self.save_hint = Some(format!(
+                    r#"Reopen with rgs.exe --config "{}""#,
+                    path.display()
+                ));
                 self.config_path = path;
                 self.config_error = None;
                 self.save_blocked = false;
             }
             Err(error) => {
-                self.report_config_error(format!("Could not save {}: {error}", path.display()))
+                self.report_config_error(format!(
+                    "Could not save {}: {error}. Use Save As...",
+                    path.display()
+                ));
+                if offer_retry
+                    && confirm(
+                        "Save failed",
+                        "Could not write configuration. Save to another location?",
+                    )
+                {
+                    self.save_as();
+                }
             }
         }
     }
@@ -510,6 +785,10 @@ impl App {
     }
 
     fn configuration_ui(&mut self, ui: &mut Ui) {
+        if self.file_task.is_some() {
+            ui.label("Configuration file operation in progress…");
+            return;
+        }
         theme::surface().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -539,32 +818,39 @@ impl App {
                     .inner
                     .clicked()
                 {
-                    self.save_config(self.config_path.clone());
+                    self.save_config(self.config_path.clone(), true);
                 }
-                if Action::Secondary.show(ui, "Save As...").clicked()
-                    && let Some(path) = config_dialog(&self.config_path)
-                        .set_file_name(config::FILE_NAME)
-                        .save_file()
-                {
-                    self.save_config(path);
+                if Action::Secondary.show(ui, "Save As...").clicked() {
+                    self.save_as();
                 }
                 if Action::Ghost.show(ui, "Reset Defaults").clicked()
                     && self.confirm_discard("Resetting defaults")
                 {
-                    self.rules = compile_rules(&Config::embedded(), &mut self.log);
+                    self.rules = editor_rules(&self.defaults, &mut self.log);
+                    self.embedded = true;
                     self.select_rule(None);
                     self.analysis_dirty = true;
                     self.log.push("Reset rules to embedded defaults.");
                 }
                 ui.separator();
-                if Action::Secondary.show(ui, "+ Add Rule").clicked() {
-                    self.rules.push(ActiveRule::new(Rule::draft()));
+                if ui
+                    .add_enabled_ui(self.rules.len() < MAX_RULES, |ui| {
+                        Action::Secondary.show(ui, "+ Add Rule")
+                    })
+                    .inner
+                    .clicked()
+                {
+                    self.rules
+                        .push(ActiveRule::new(rgs_core::CompiledRule::new(Rule::draft())));
                     self.select_rule(Some(self.rules.len() - 1));
                     self.analysis_dirty = true;
                 }
             });
+            if let Some(hint) = &self.save_hint {
+                ui.weak(hint);
+            }
             if let Some(error) = &self.config_error {
-                ui.colored_label(theme::ERROR, error);
+                error_label(ui, error);
             }
         });
         ui.add_space(2.0);
@@ -711,10 +997,10 @@ impl App {
                                         .changed();
                             });
                             row.col(|ui| preview(ui, entry.rule.display_name(), false));
-                            row.col(|ui| match &entry.regex {
-                                Ok(_) => rule_preview(ui, &entry.rule.pattern),
-                                Err(error) => {
-                                    ui.colored_label(ui.visuals().error_fg_color, "Invalid regex")
+                            row.col(|ui| match entry.compiled.error() {
+                                None => rule_preview(ui, &entry.rule.pattern),
+                                Some(error) => {
+                                    ui.colored_label(ui.visuals().error_fg_color, "Invalid rule")
                                         .on_hover_text(error);
                                 }
                             });
@@ -836,22 +1122,15 @@ impl App {
                                     &mut entry.rule.pattern,
                                     &mut self.regex_height,
                                 ) {
-                                    entry.recompile();
                                     self.analysis_dirty = true;
-                                    // The table preview was drawn before the editor.
                                     pattern.ctx().request_repaint();
-                                    if let Err(error) = &entry.regex {
-                                        log_regex_error(
-                                            &mut self.log,
-                                            index,
-                                            entry.rule.display_name(),
-                                            error,
-                                        );
-                                    }
                                 }
                                 regex_status(pattern, entry);
                             });
-                            mapping_fields(ui, &mut entry.rule);
+                            self.analysis_dirty |= mapping_fields(ui, &mut entry.rule);
+                            if let Some(error) = entry.compiled.error() {
+                                error_label(ui, error);
+                            }
                         });
                 });
                 false
@@ -955,7 +1234,16 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.poll_files();
+        if ui.ctx().input(|i| i.viewport().close_requested())
+            && (self.file_task.is_some() || !self.confirm_discard("Closing RGS"))
+        {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+        self.refresh_analysis();
         self.workspace_ui(ui);
+        self.refresh_analysis();
     }
 }
 
@@ -1016,7 +1304,7 @@ fn help_text(ui: &mut Ui) {
                  фильтры по URL и Domain/IPv4/IPv6 могли формироваться одновременно.",
                 "Выберите SIEM, отметьте нужные категории в Rule filters (All — отметить все, \
                  None — снять все) и нажмите Generate.",
-                "Фильтр справа можно править вручную. Copy копирует итоговый фильтр, \
+                "Большие фильтры показаны по страницам. Copy копирует весь фильтр, \
                  Clear очищает и ввод, и результат.",
                 "Not Included / Unmatched показывает пропущенные строки и причины: \
                  Unrecognized — не распознано, Category unchecked (…) — категория не отмечена, \
@@ -1039,7 +1327,7 @@ fn help_text(ui: &mut Ui) {
                  изменить высоту поля. Test Pattern проверяет строку как есть, напрямую по регулярному выражению.",
                 "{field} — поле из списка. Если полей несколько, перечислите их через запятую: \
                  условия объединятся через OR.",
-                "{val} — одно значение без автокавычек. Пишите кавычки в самом шаблоне, \
+                "{val} — одно значение. Кавычки в шаблоне обязательны, \
                  например \"{val}\" или '%{val}%'.",
                 "{list} — список значений в кавычках для выбранной SIEM: \
                  {field} in [{list}] или {field} IN ({list}).",
@@ -1122,10 +1410,11 @@ fn editor(ui: &mut Ui, id: &str, text: &mut String, hint: &str) -> bool {
 }
 
 fn test_pattern_result(ui: &mut Ui, entry: &ActiveRule, sample: &str) {
-    let message = match &entry.regex {
+    let message = match entry.test(sample) {
+        Err(error) if error.starts_with("Checking") || error.starts_with("Sample") => error,
         Err(_) => "Fix the regex to test a sample.",
         Ok(_) if sample.is_empty() => "Test an indicator against the regex as typed.",
-        Ok(regex) if regex.is_match(sample) => "Match",
+        Ok(true) => "Match",
         Ok(_) => "No match",
     };
     ui.label(RichText::new(message).small().color(theme::MUTED));
@@ -1154,7 +1443,11 @@ fn regex_field(ui: &mut Ui, pattern: &mut String, height: &mut f32) -> bool {
 }
 
 fn regex_status(ui: &mut Ui, entry: &ActiveRule) {
-    match &entry.regex {
+    if entry.rule.pattern != entry.compiled.rule().pattern {
+        ui.weak("Checking regex…");
+        return;
+    }
+    match entry.test("") {
         Ok(_) => ui.label(
             RichText::new("Regex is valid")
                 .small()
@@ -1170,18 +1463,26 @@ fn regex_status(ui: &mut Ui, entry: &ActiveRule) {
     };
 }
 
-fn mapping_fields(ui: &mut Ui, rule: &mut Rule) {
+fn mapping_fields(ui: &mut Ui, rule: &mut Rule) -> bool {
+    let mut changed = false;
     ui.add_space(5.0);
     ui.separator();
-    ui.label(RichText::new(r#"{field}: current field · {val}: single value (write your own quotes, e.g. "{val}") · {list}: quoted list"#).small().color(theme::MUTED));
+    ui.label(
+        RichText::new(
+            r#"{field}: field · {val}: quote as MP "{val}" or KUMA '{val}' · {list}: quoted list"#,
+        )
+        .small()
+        .color(theme::MUTED),
+    );
     ui.columns_const(|[mp, kuma]| {
-        wrapped_field_editor(mp, "MP Fields", &mut rule.mp_fields);
-        wrapped_field_editor(kuma, "KUMA Fields", &mut rule.kuma_fields);
+        changed |= wrapped_field_editor(mp, "MP Fields", &mut rule.mp_fields);
+        changed |= wrapped_field_editor(kuma, "KUMA Fields", &mut rule.kuma_fields);
     });
     ui.columns_const(|[mp, kuma]| {
-        wrapped_field_editor(mp, "MP Template", &mut rule.mp_template);
-        wrapped_field_editor(kuma, "KUMA Template", &mut rule.kuma_template);
+        changed |= wrapped_field_editor(mp, "MP Template", &mut rule.mp_template);
+        changed |= wrapped_field_editor(kuma, "KUMA Template", &mut rule.kuma_template);
     });
+    changed
 }
 
 fn regex_resize_handle(ui: &mut Ui, height: &mut f32) {
@@ -1228,9 +1529,9 @@ fn rule_chip(ui: &mut Ui, entry: &mut ActiveRule, count: usize) -> bool {
             egui::TextFormat::simple(font, egui::Color32::PLACEHOLDER),
         );
     }
-    let tooltip = match &entry.regex {
-        Ok(_) => full_name.into(),
-        Err(error) => format!("{full_name}\n{error}"),
+    let tooltip = match entry.compiled.error() {
+        None => full_name.into(),
+        Some(error) => format!("{full_name}\n{error}"),
     };
     let mut response = theme::rule_chip(ui, job, entry.checked, count > 0).on_hover_text(tooltip);
     if response.clicked() {
@@ -1270,38 +1571,54 @@ fn field_editor(ui: &mut Ui, label: &str, value: &mut String, mono: bool) -> boo
         .changed()
 }
 
-fn wrapped_field_editor(ui: &mut Ui, label: &str, value: &mut String) {
+fn wrapped_field_editor(ui: &mut Ui, label: &str, value: &mut String) -> bool {
     let caption = ui.label(label);
-    ui.add(theme::text_edit(
-        TextEdit::multiline(value)
-            .font(egui::TextStyle::Monospace)
-            .desired_rows(2)
-            .desired_width(ui.available_width()),
-    ))
-    .labelled_by(caption.id);
+    let changed = ui
+        .add(theme::text_edit(
+            TextEdit::multiline(value)
+                .font(egui::TextStyle::Monospace)
+                .desired_rows(2)
+                .desired_width(ui.available_width()),
+        ))
+        .labelled_by(caption.id)
+        .changed();
     ui.add_space(4.0);
+    changed
 }
 
-fn compile_rules(config: &Config, log: &mut Log) -> Vec<ActiveRule> {
+fn editor_rules(config: &Config, log: &mut Log) -> Vec<ActiveRule> {
     config
-        .rules
-        .iter()
-        .cloned()
+        .compile_rules()
+        .into_iter()
         .enumerate()
         .map(|(index, rule)| {
             let entry = ActiveRule::new(rule);
-            if let Err(error) = &entry.regex {
-                log_regex_error(log, index, entry.rule.display_name(), error);
+            if let Some(error) = entry.compiled.error() {
+                log_rule_error(log, index, entry.rule.display_name(), error);
             }
             entry
         })
         .collect()
 }
 
-fn log_regex_error(log: &mut Log, index: usize, name: &str, error: &str) {
+fn log_rule_error(log: &mut Log, index: usize, name: &str, error: &str) {
     log.push(format!("Rule #{} ({name}): {error}", index + 1));
 }
 
+fn error_label(ui: &mut Ui, error: &str) {
+    let summary = error.lines().next().unwrap_or("Error");
+    ui.add(egui::Label::new(RichText::new(summary).color(theme::ERROR)).truncate())
+        .on_hover_text(error);
+}
+fn confirm(title: &str, message: &str) -> bool {
+    rfd::MessageDialog::new()
+        .set_title(title)
+        .set_description(message)
+        .set_level(rfd::MessageLevel::Warning)
+        .set_buttons(rfd::MessageButtons::OkCancel)
+        .show()
+        == rfd::MessageDialogResult::Ok
+}
 fn config_dialog(path: &Path) -> rfd::FileDialog {
     let dialog = rfd::FileDialog::new().add_filter("TOML configuration", &["toml"]);
     match path.parent() {
@@ -1314,13 +1631,29 @@ fn config_dialog(path: &Path) -> rfd::FileDialog {
 mod tests {
     use super::*;
 
+    fn settle(app: &mut App) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            app.poll_files();
+            app.refresh_analysis();
+            if app.preview_at.is_some() {
+                app.submit(false);
+            }
+            if !app.worker.busy && app.file_task.is_none() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "worker timeout");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
     fn draw(
         ctx: &egui::Context,
         app: &mut App,
         view: fn(&mut App, &mut Ui),
         events: Vec<egui::Event>,
     ) -> egui::FullOutput {
-        ctx.run_ui(
+        settle(app);
+        let output = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -1330,7 +1663,9 @@ mod tests {
                 ..Default::default()
             },
             |ui| view(app, ui),
-        )
+        );
+        settle(app);
+        output
     }
 
     fn text_center(output: &egui::FullOutput, label: &str) -> Option<egui::Pos2> {
@@ -1648,6 +1983,7 @@ mod tests {
         let view = App::generator_ui;
         app.input = "https://example.org/path\nunknown?".into();
         app.generate();
+        settle(&mut app);
         assert!(app.output.contains(r#"dst.host contains "example.org""#));
         assert!(
             app.output
@@ -1875,6 +2211,7 @@ mod tests {
 
         app.input = "1[.]2.3.4\nunknown?\n1.2.3.4".into();
         app.generate();
+        settle(&mut app);
         assert!(app.output.contains(r#"["1.2.3.4"]"#));
         app.output = "manual query".into();
         app.input.clear();
@@ -1896,7 +2233,117 @@ mod tests {
         assert_eq!(app.output, "manual query");
         assert_eq!(app.analysis.raw, 0);
         app.generate();
+        settle(&mut app);
         assert!(app.output.is_empty());
         assert_eq!(app.output, app.last_generated);
+    }
+    #[test]
+    fn failed_save_keeps_dirty_state_and_path_and_save_as_recovers() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad.toml");
+        std::fs::write(&path, "broken[").unwrap();
+        let mut app = App::with_args(&ctx, ["--config".into(), path.clone().into_os_string()]);
+        assert!(app.embedded && app.save_blocked);
+        app.rules[0].rule.enabled = false;
+        app.analysis_dirty = true;
+        settle(&mut app);
+        app.save_config(dir.path().join("missing/new.toml"), false);
+        settle(&mut app);
+        assert!(app.config_modified());
+        assert_eq!(app.config_path, path);
+        assert!(app.config_error.is_some());
+        let new_path = dir.path().join("правила.toml");
+        app.save_config(new_path.clone(), false);
+        settle(&mut app);
+        assert!(!app.config_modified() && !app.save_blocked);
+        assert_eq!(app.config_path, new_path);
+        app.load_config(new_path);
+        settle(&mut app);
+        assert!(!app.rules[0].rule.enabled);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "broken[");
+    }
+    #[test]
+    fn failed_generation_and_slow_results_do_not_overwrite_edits() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::with_args(
+            &ctx,
+            [
+                "--config".into(),
+                dir.path().join("missing").into_os_string(),
+            ],
+        );
+        app.input = "example.org".into();
+        app.generate();
+        settle(&mut app);
+        assert!(!app.session.stale());
+        app.generate();
+        app.output = "manual".into();
+        app.session.edits += 1;
+        settle(&mut app);
+        assert_eq!(app.output, "manual");
+        app.rules[0].rule.pattern = "[".into();
+        app.analysis_dirty = true;
+        app.generate();
+        settle(&mut app);
+        assert!(app.session.stale());
+        assert!(app.generation_error.is_some());
+        assert_eq!(app.output, "manual");
+        assert!(app.log.text().contains("Generation failed"));
+        app.rules[0].rule.enabled = false;
+        app.analysis_dirty = true;
+        app.generate();
+        app.input = "?".into();
+        app.analysis_dirty = true;
+        settle(&mut app);
+        assert_eq!(app.output, "manual");
+        assert_eq!(app.analysis.unrecognized, 1);
+    }
+    #[test]
+    #[ignore = "manual Windows release baseline; timings depend on hardware"]
+    fn release_workloads() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::with_args(
+            &ctx,
+            [
+                "--config".into(),
+                dir.path().join("missing").into_os_string(),
+            ],
+        );
+        for (n, kind) in [
+            (1000, "mixed"),
+            (10000, "mixed"),
+            (10000, "domains"),
+            (10000, "omissions"),
+        ] {
+            app.input = (0..n)
+                .map(|i| match (kind, i % 4) {
+                    ("omissions", _) | ("mixed", 0) => format!("unknown-{i}?"),
+                    ("mixed", 1) => format!("sample{i}.exe"),
+                    ("mixed", 2) => format!("192.0.{}.{}", i / 256, i % 256),
+                    _ => format!("host{i}.example.org"),
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            for target in [Target::MaxPatrol, Target::Kuma] {
+                app.target = target;
+                app.analysis_dirty = true;
+                let now = Instant::now();
+                app.generate();
+                settle(&mut app);
+                let generation = now.elapsed();
+                assert_eq!(app.analysis.raw, n);
+                assert!(app.generation_error.is_none());
+                let frame = Instant::now();
+                let _ = draw(&ctx, &mut app, App::generator_ui, vec![]);
+                println!(
+                    "{kind} {n} {target}: {} bytes, worker {generation:?}, headless frame {:?}",
+                    app.output.len(),
+                    frame.elapsed()
+                );
+            }
+        }
     }
 }
