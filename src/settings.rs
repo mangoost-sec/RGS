@@ -1,4 +1,4 @@
-use super::{Config, Entry, Icon, PathBuf, Rgs, Ui, config, warning};
+use super::{Config, Entry, Icon, PathBuf, Rgs, Ui, config};
 use cpui::{FileDialog, FileDialogOutcome, TableColumn};
 use rgs_core::{CompiledRule, MAX_RULES, Rule};
 
@@ -9,7 +9,8 @@ pub enum FileResult {
 }
 impl Rgs {
     pub fn dirty(&self) -> bool {
-        !self.rules.iter().map(|r| &r.draft).eq(&self.saved.rules)
+        self.templates.items != self.saved.templates
+            || !self.rules.iter().map(|r| &r.draft).eq(&self.saved.rules)
     }
     pub fn replace_rules(&mut self, rules: Vec<CompiledRule>) {
         self.rules = rules
@@ -46,6 +47,7 @@ impl Rgs {
             return;
         }
         let snapshot = Config {
+            templates: self.templates.items.clone(),
             rules: self.rules.iter().map(|e| e.draft.clone()).collect(),
         };
         self.file = Some(std::thread::spawn(move || {
@@ -94,6 +96,7 @@ impl Rgs {
             .unwrap_or_else(|_| FileResult::Error("Configuration task failed".into()))
         {
             FileResult::Loaded(c, rules, path) => {
+                self.templates = crate::templates::Library::new(c.templates.clone());
                 self.replace_rules(rules);
                 (c, path, "Loaded")
             }
@@ -112,12 +115,27 @@ impl Rgs {
         self.log.push(format!("{status} {}", self.path.display()));
         ui.toast(format!("{status} configuration")).success();
     }
+    pub fn save_controls(&mut self, ui: &mut Ui) {
+        let invalid = self.rules.iter().any(|e| !e.valid())
+            || rgs_core::templates::validate_templates(&self.templates.items).is_err();
+        if ui
+            .button("Save Config")
+            .primary()
+            .disabled(self.save_blocked || invalid)
+            .clicked()
+        {
+            self.save(self.path.clone());
+            ui.request_repaint();
+        }
+        if ui.button("Save As…").disabled(invalid).clicked() {
+            self.choose(ui, true);
+        }
+    }
     pub fn settings(&mut self, ui: &mut Ui) {
         if self.file.is_some() {
             ui.text("Configuration operation in progress…");
             return;
         }
-        let invalid = self.rules.iter().any(|e| !e.valid());
         ui.row().w_fill().gap(6).children(|ui| {
             if ui.button("Load Config…").clicked() {
                 if self.dirty() {
@@ -126,18 +144,7 @@ impl Rgs {
                     self.choose(ui, false);
                 }
             }
-            if ui
-                .button("Save Config")
-                .primary()
-                .disabled(self.save_blocked || invalid)
-                .clicked()
-            {
-                self.save(self.path.clone());
-                ui.request_repaint();
-            }
-            if ui.button("Save As…").disabled(invalid).clicked() {
-                self.choose(ui, true);
-            }
+            self.save_controls(ui);
             if ui.button("Reset Defaults").ghost().clicked() {
                 ui.open_dialog("reset");
             }
@@ -156,7 +163,7 @@ impl Rgs {
                 self.changed();
             }
         });
-        ui.row().w_fill().gap(8).children(|ui| {
+        ui.row().w_fill().h(26).gap(8).children(|ui| {
             if self.dirty() {
                 ui.badge("Unsaved changes").warning();
             }
@@ -170,25 +177,22 @@ impl Rgs {
                 .w_fill()
                 .truncate()
                 .tooltip(format!(
-                    "Reopen: rgs-cpui.exe --config \"{}\"",
+                    "Reopen: rgs.exe --config \"{}\"",
                     self.path.display()
                 ));
         });
-        if invalid {
-            warning(
-                ui,
-                "Waiting for validation or invalid enabled rule. Fix or disable it before saving.",
-            );
-        }
         if ui
-            .alert_dialog("load-confirm", "Discard unsaved rules on load?")
+            .alert_dialog("load-confirm", "Discard unsaved configuration on load?")
             .confirm("Choose file")
             .confirmed()
         {
             self.choose(ui, false);
         }
         if ui
-            .alert_dialog("reset", "Replace rules with embedded defaults?")
+            .alert_dialog(
+                "reset",
+                "Replace rules and templates with embedded defaults?",
+            )
             .description("No file will be changed until you save.")
             .confirm("Reset")
             .confirmed()
@@ -196,11 +200,15 @@ impl Rgs {
             match Config::embedded() {
                 Ok(c) => {
                     self.replace_rules(c.compile_rules());
+                    self.templates = crate::templates::Library::new(c.templates);
                     self.embedded = true;
                     self.log.push("Reset to embedded defaults.");
                 }
                 Err(e) => self.file_error = Some(e.to_string()),
             }
+        }
+        if let Err(e) = rgs_core::templates::validate_templates(&self.templates.items) {
+            super::warning(ui, &format!("Templates: {e}"));
         }
         let mut width = self.rules_width;
         ui.resizable(&mut width)
@@ -216,6 +224,7 @@ impl Rgs {
             TableColumn::new("Rule"),
             TableColumn::new("Enabled").w(78),
         ];
+        let danger = ui.theme().danger;
         let old = self.selected;
         let mut changed = false;
         ui.table(&columns, self.rules.len())
@@ -225,10 +234,10 @@ impl Rgs {
                 let e = &mut self.rules[i];
                 row.text(i + 1).muted();
                 let title = e.draft.display_name().to_owned();
-                if e.valid() {
-                    row.text(&title);
+                if e.selected.compiled.error().is_some() {
+                    row.text(&title).text_color(danger);
                 } else {
-                    row.text(format!("! {title}"));
+                    row.text(&title);
                 }
                 row.cell(|ui| {
                     changed |= ui
@@ -307,45 +316,40 @@ impl Rgs {
                         .text_input(&mut e.draft.name)
                         .aria_label("Name")
                         .changed();
-                    ui.row().w_fill().gap(6).children(|ui| {
-                        ui.text("Regex").font_medium();
-                        ui.spacer();
-                        if ui
-                            .button("−")
-                            .small()
-                            .tooltip("Reduce regex height")
-                            .clicked()
-                        {
-                            self.regex_height = (self.regex_height - 40.).max(70.);
-                        }
-                        if ui
-                            .button("+")
-                            .small()
-                            .tooltip("Increase regex height")
-                            .clicked()
-                        {
-                            self.regex_height = (self.regex_height + 40.).min(600.);
-                        }
+                    ui.text("Regex · PCRE (Legacy)").font_medium();
+                    ui.column().w_fill().gap(0).children(|ui| {
+                        changed |= ui
+                            .textarea(&mut e.draft.pattern)
+                            .aria_label("Regex")
+                            .mono()
+                            .h(self.regex_height)
+                            .changed();
+                        super::resize_handle(ui, "Resize regex", &mut self.regex_height, 600.);
                     });
-                    changed |= ui
-                        .textarea(&mut e.draft.pattern)
-                        .aria_label("Regex")
-                        .mono()
-                        .h(self.regex_height)
-                        .changed();
-                    if e.pending() {
-                        ui.text("Validating…").muted();
-                    } else if let Some(error) = e.selected.compiled.error() {
-                        warning(ui, error);
+                    // Keep one status row so validation never moves the editor.
+                    let theme = ui.theme();
+                    let pending = e.pending();
+                    let error = e.selected.compiled.error();
+                    let status = if pending {
+                        "Checking rule…"
                     } else {
-                        ui.text("Valid rule").muted();
-                    }
+                        error.unwrap_or("Last check: valid rule")
+                    };
+                    ui.text(status.lines().next().unwrap_or(status))
+                        .text_color(if !pending && error.is_some() {
+                            theme.danger
+                        } else {
+                            theme.muted_foreground
+                        })
+                        .w_fill()
+                        .truncate()
+                        .tooltip(status);
                     ui.row().w_fill().gap(8).children(|ui| {
                         ui.text_input(&mut self.sample)
                             .aria_label("Test Pattern")
                             .placeholder("Test Pattern")
                             .mono();
-                        if !self.sample.is_empty() && !e.pending() {
+                        if !pending && !self.sample.is_empty() {
                             match e.selected.compiled.test(&self.sample) {
                                 Ok(true) => {
                                     ui.badge("Match").success();
@@ -353,8 +357,8 @@ impl Rgs {
                                 Ok(false) => {
                                     ui.badge("No match");
                                 }
-                                Err(_) => {
-                                    ui.badge("Check regex or sample").warning();
+                                Err(error) => {
+                                    ui.badge("Check regex or sample").warning().tooltip(error);
                                 }
                             }
                         }

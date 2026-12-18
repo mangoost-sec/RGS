@@ -1,6 +1,6 @@
 [package]
 name = "request-generation-siem"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 publish = false
 
@@ -10,12 +10,15 @@ path = "src/main.rs"
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-eframe = { version = "0.34", default-features = false, features = ["default_fonts", "glow"] }
-egui_extras = { version = "0.34", default-features = false }
+cpui = { git = "https://github.com/DEEIX-AI/cpui", rev = "c226de1988683fc61b17eb7cc11edf9f394e08c5" }
 rgs-core = { path = "crates/rgs-core" }
 rfd = { version = "0.17", default-features = false }
 tempfile = "3"
 toml = "1"
+
+[dev-dependencies]
+cpui-test = { git = "https://github.com/DEEIX-AI/cpui", rev = "c226de1988683fc61b17eb7cc11edf9f394e08c5" }
+png = "0.18"
 
 [build-dependencies]
 winresource = { version = "0.1.34", default-features = false }

@@ -1,7 +1,36 @@
 [[rules]]
 name = "URL"
 enabled = true
-pattern = '(?i)^(?:https?|ftps?|wss?)://\S+$'
+pattern = '''
+(?ix)\A
+(?(DEFINE)
+  (?<octet> 25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9] )
+  (?<ipv4> (?:(?&octet)\.){3}(?&octet) )
+  (?<h> [a-f0-9]{1,4} )
+  (?<end> (?&h):(?&h)|(?&ipv4) )
+  (?<ipv6>
+      (?:(?&h):){6}(?&end)
+    | ::(?:(?&h):){0,5}(?&end)
+    | (?:(?&h):){1,5}:(?&end)
+    | (?:(?&h):){1,4}:(?&h):(?&end)
+    | (?:(?&h):){1,3}:(?&h):(?&h):(?&end)
+    | (?:(?&h):){1,2}:(?&h):(?&h):(?&h):(?&end)
+    | (?&h)::(?&h):(?&h):(?&h):(?&h):(?&end)
+    | (?:(?&h):){1,6}:(?&h)
+    | (?:(?&h):){1,7}:
+    | ::(?&h)?
+  )
+  (?<label> [\p{L}\p{N}](?:[\p{L}\p{N}\p{M}-]{0,61}[\p{L}\p{N}\p{M}])? )
+)
+(?:https?|ftps?|wss?):\/\/
+(?: [^\s\p{Cc}\\\/?\#@\[\]<>\x22]++ @ )?
+(?: \[(?&ipv6)\] | (?&ipv4) |
+    (?= [^:\/?\#]{1,253} \.? (?:[:\/?\#]|\z) )
+    (?!(?:[0-9]+\.)*[0-9]+\.? (?:[:\/?\#]|\z))
+    (?&label)(?:\.(?&label))*\.?
+)
+(?:: (?:[0-9]{1,4}|[0-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]) )?
+(?:[\/?\#][^\s\p{Cc}\\<>\x22]*)?\z'''
 mp_fields = "uri"
 mp_template = '{field} contains "{val}"'
 kuma_fields = "RequestUrl"
@@ -10,7 +39,7 @@ kuma_template = "{field} ILIKE '%{val}%'"
 [[rules]]
 name = "IPv4"
 enabled = true
-pattern = '^(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])$'
+pattern = '\A(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\z'
 mp_fields = "src.ip, dst.ip, external_src.ip, external_dst.ip"
 mp_template = "{field} in [{list}]"
 kuma_fields = "SourceAddress, DestinationAddress, SourceTranslatedAddress, DestinationTranslatedAddress"
@@ -22,7 +51,7 @@ enabled = true
 # Eight hex groups, or a :: that replaces one or more groups. The dotted
 # decimal tail occupies two groups; zone identifiers are not part of an address.
 pattern = '''
-(?ix)^(?:
+(?ix)\A(?:
     (?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}
   | (?:[0-9a-f]{1,4}:){1,7}:
   | (?:[0-9a-f]{1,4}:){1,6}:[0-9a-f]{1,4}
@@ -43,7 +72,7 @@ pattern = '''
     )
     (?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}
     (?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])
-)$'''
+)\z'''
 mp_fields = "src.ip, dst.ip, external_src.ip, external_dst.ip"
 mp_template = "{field} in [{list}]"
 kuma_fields = "SourceAddress, DestinationAddress, SourceTranslatedAddress, DestinationTranslatedAddress"
@@ -52,7 +81,7 @@ kuma_template = "{field} IN ({list})"
 [[rules]]
 name = "SHA256"
 enabled = true
-pattern = '^[A-Fa-f0-9]{64}$'
+pattern = '\A[A-Fa-f0-9]{64}\z'
 mp_fields = "object.hash.sha256, object.process.hash.sha256, object.process.parent.hash.sha256"
 mp_template = "{field} in [{list}]"
 kuma_fields = "FileHash, OldFileHash"
@@ -61,7 +90,7 @@ kuma_template = "{field} IN ({list})"
 [[rules]]
 name = "SHA1"
 enabled = true
-pattern = '^[A-Fa-f0-9]{40}$'
+pattern = '\A[A-Fa-f0-9]{40}\z'
 mp_fields = "object.hash.sha1, object.process.hash.sha1, object.process.parent.hash.sha1"
 mp_template = "{field} in [{list}]"
 kuma_fields = "FileHash, OldFileHash"
@@ -70,7 +99,7 @@ kuma_template = "{field} IN ({list})"
 [[rules]]
 name = "MD5"
 enabled = true
-pattern = '^[A-Fa-f0-9]{32}$'
+pattern = '\A[A-Fa-f0-9]{32}\z'
 mp_fields = "object.hash.md5, object.process.hash.md5, object.process.parent.hash.md5"
 mp_template = "{field} in [{list}]"
 kuma_fields = "FileHash, OldFileHash"
@@ -79,7 +108,13 @@ kuma_template = "{field} IN ({list})"
 [[rules]]
 name = "Email"
 enabled = true
-pattern = '^[A-Za-z0-9_.+\-]+@[A-Za-z0-9\-]+\.[A-Za-z0-9\-.]+$'
+pattern = '''
+(?x)\A
+(?!\/)(?=.{1,254}\z)(?=[^@]{1,64}@)
+[\p{L}\p{N}\p{M}!\#$%&\x27*+\/=?^_`{|}~-]++
+(?:\.[\p{L}\p{N}\p{M}!\#$%&\x27*+\/=?^_`{|}~-]++)*+ @
+(?: [\p{L}\p{N}] (?:[\p{L}\p{N}\p{M}-]{0,61}[\p{L}\p{N}\p{M}])? \. )+
+(?: \p{L}{2,63} | (?i:xn--[a-z0-9](?:[a-z0-9-]{0,57}[a-z0-9])?) )\z'''
 mp_fields = "subject.account.contact, subject.account.name, object.account.contact, object.account.name"
 mp_template = "{field} in [{list}]"
 kuma_fields = "FilePath, DestinationUserName, SourceUserName"
@@ -88,7 +123,13 @@ kuma_template = "{field} ILIKE '%{val}%'"
 [[rules]]
 name = "Windows Path"
 enabled = true
-pattern = '^(?:[A-Za-z]:[\\/].*|\\\\[^\\/\s]+\\[^\\/]+(?:\\.*)?)$'
+pattern = '''
+(?ix)\A
+(?:
+    (?:\\\\\?\\)? [a-z]: [\\\/]
+  | \\\\ (?:\?\\UNC\\)? [^\\\/\s:*?"<>|\x00-\x1f]++ \\ [^\\\/:*?"<>|\x00-\x1f]++ (?:[\\\/]|\z)
+)
+[^:*?"<>|\x00-\x1f]*\z'''
 mp_fields = "object.fullpath"
 mp_template = '{field} contains "{val}"'
 kuma_fields = "DestinationProcessName, SourceProcessName, DeviceCustomString4, FilePath"
@@ -97,7 +138,7 @@ kuma_template = "{field} ILIKE '%{val}%'"
 [[rules]]
 name = "Linux Path"
 enabled = true
-pattern = '^/[^/].*$'
+pattern = '\A\/(?!\/)[^\x00\r\n]*\z'
 mp_fields = "object.fullpath"
 mp_template = '{field} contains "{val}"'
 kuma_fields = "DestinationProcessName, SourceProcessName, DeviceCustomString4, FilePath"
@@ -106,7 +147,7 @@ kuma_template = "{field} ILIKE '%{val}%'"
 [[rules]]
 name = "Process"
 enabled = true
-pattern = '(?i)^[^\\/:*?"<>|\x00-\x1f]+\.(?:exe|scr)$'
+pattern = '(?i)\A(?=.{1,255}\z)(?![^\s@]+@[^\s@]+\z)(?![. ]+\.)[^\\\/:*?"<>|\x00-\x1f]+\.(?:exe|scr)\z'
 mp_fields = "object.process.name"
 mp_template = "{field} in [{list}]"
 kuma_fields = "DestinationProcessName, SourceProcessName, DeviceCustomString4"
@@ -115,7 +156,7 @@ kuma_template = "{field} ILIKE '%{val}%'"
 [[rules]]
 name = "Filename"
 enabled = true
-pattern = '(?i)^[^\\/:*?"<>|\x00-\x1f]+\.(?:dll|sys|msi|msp|cpl|elf|so(?:\.[0-9]+)*|ko|dylib|o|a|lib|bat|cmd|ps1|psm1|psd1|sh|bash|vbs|vbe|js|jse|wsf|wsh|py|pyc|rb|php|asp|aspx|jsp|hta|lnk|jar|class|apk|deb|rpm|zip|rar|7z|tar|gz|tgz|bz2|xz|iso|img|docm|xlsm|pptm|txt|log|conf|cfg|ini|config|reg|dat|tmp|dmp|xml|json)$'
+pattern = '(?i)\A(?=.{1,255}\z)(?![^\s@]+@[^\s@]+\z)(?![. ]+\.)[^\\\/:*?"<>|\x00-\x1f]+\.(?:dll|sys|msi|msp|cpl|elf|so(?:\.[0-9]+)*|ko|dylib|o|a|lib|bat|cmd|ps1|psm1|psd1|sh|bash|vbs|vbe|js|jse|wsf|wsh|py|pyc|rb|php|asp|aspx|jsp|hta|lnk|jar|class|apk|deb|rpm|zip|rar|7z|tar|gz|tgz|bz2|xz|iso|img|docx?|docm|xlsx?|xlsm|pptx?|pptm|pdf|rtf|odt|ods|odp|csv|eml|msg|html?|jsm|mjs|ts|png|jpe?g|gif|bmp|svg|webp|mp[34]|wav|yml|yaml|sql|db|sqlite|pem|crt|cer|pfx|key|cab|vhdx?|dmg|bin|msix|chm|war|lua|psd|txt|log|conf|cfg|ini|config|reg|dat|tmp|dmp|xml|json)\z'
 mp_fields = "object.name, object.process.name"
 mp_template = "{field} in [{list}]"
 kuma_fields = "FileName"
@@ -126,18 +167,21 @@ name = "Domain"
 enabled = true
 # Recognize common TLDs and IDNs without treating file extensions as domains.
 pattern = '''
-(?ix)^
-(?:[a-z0-9[\p{Cyrillic}&&\p{L}]](?:[a-z0-9\-[\p{Cyrillic}&&\p{L}]]{0,61}[a-z0-9[\p{Cyrillic}&&\p{L}]])?\.)+
+(?ix)\A(?=.{1,253}\.?\z)
+(?: [\p{L}\p{N}] (?: [\p{L}\p{N}\p{M}-]{0,61} [\p{L}\p{N}\p{M}] )? \. )+
 (?:
     com|net|org|info|biz|name|pro|edu|gov|mil|int|arpa|onion|local
-  | io|co|me|tv|cc|ws|us|uk|de|fr|nl|eu|ru|su|by|kz|ua|uz|az|am|ge|md|pl|cz|it|es|pt|se|no|fi|dk|ch|at|be|tr|il|ae|sa
+  | ai|io|co|ca|ie|is|gr|ro|hu|sk|ee|lv|lt|rs|bg|hr|si|id|vn|th|ph|my|pk|bd
+  | ir|eg|ke|pe|ve|to|ly|cx|bz|gg|fm|la|nu|pw|tk|ml|ga|cf|gq|ac|ad|al|ao|ba|bo|bw|cr|cy|do|ec|et|gt|hn|jo|kg|kh|kw|lb|lk|lu|ma|mn|mt|np|om|pa|pr|qa|sd|sn|sy|tj|tn|ug|uy|ye|zw
+  | me|tv|cc|ws|us|uk|de|fr|nl|eu|ru|su|by|kz|ua|uz|az|am|ge|md|pl|cz|it|es|pt|se|no|fi|dk|ch|at|be|tr|il|ae|sa
   | in|cn|jp|kr|tw|hk|sg|au|nz|br|mx|ar|cl|za|ng
-  | xyz|top|site|online|club|shop|store|cloud|tech|app|dev|live|world|space|fun|icu|vip|win|bid|click|link|loan|work|life
+  | example|test|internal|lan|xyz|top|site|online|club|shop|store|cloud|tech|app|dev|live|world|space|fun|icu|vip|win|bid|click|link|loan|work|life
+  | agency|company|design|finance|global|guru|help|international|marketing|one|page|plus|report|science|social|software|solution|tools|trade
   | website|host|press|digital|network|services|solutions|systems|security|support|center|email|group|team|zone|today
   | news|media|blog|wiki|mobi|asia|tel|aero|coop|museum|travel
   | xn--[a-z0-9][a-z0-9-]{0,57}[a-z0-9]
-  | рф|бел|укр|онлайн|сайт|орг|рус|москва
-)\.?$'''
+  | 中国|中國|公司|网络|香港|日本|みんな|한국|भारत|рф|бел|укр|онлайн|сайт|орг|рус|москва
+)\.?\z'''
 mp_fields = "dst.host, src.host, dns.query, object.path, object.value, object.query, datafield1"
 mp_template = '{field} contains "{val}"'
 kuma_fields = "DestinationHostName, RequestUrl, Message"
@@ -151,3 +195,23 @@ mp_fields = "body"
 mp_template = '{field} contains "{val}"'
 kuma_fields = "Raw"
 kuma_template = "{field} ILIKE '%{val}%'"
+
+[[templates]]
+name = "Host and account · MaxPatrol"
+body = "dst.host = {{host:mp}} and subject.account.name = {{account:mp}}"
+fields = ["host", "account"]
+
+[[templates]]
+name = "Host and account · KUMA"
+body = "DestinationHostName = {{host:kuma}} AND DestinationUserName = {{account:kuma}}"
+fields = ["host", "account"]
+
+[[templates]]
+name = "ip2host - MP"
+body = "(src.ip = {{IP:mp}} and src.host != {{IP:mp}} and src.host != null) or (dst.ip = {{IP:mp}} and dst.host != {{IP:mp}} and dst.host != null) or (event_src.ip = {{IP:mp}} and event_src.host != {{IP:mp}} and event_src.host != null) or (src.ip = {{IP:mp}} and subject.name contains \"$\") or (assigned_src_ip = {{IP:mp}} and event_src.category = \"VPN\")"
+fields = ["IP"]
+
+[[templates]]
+name = "ip2host - Kuma"
+body = "((SourceAddress = {{IP:kuma}} AND DestinationUserName ILIKE '%$%') OR (DestinationAddress = {{IP:kuma}} AND DeviceVendor = 'Kaspersky' AND DeviceProduct != 'EDR') OR (SourceAddress = {{IP:kuma}} AND SourceHostName != '' and SourceHostName != {{IP:kuma}}) OR (DestinationAddress = {{IP:kuma}} AND DestinationUserName ILIKE '%$%') OR DeviceAddress = {{IP:kuma}})"
+fields = ["IP"]

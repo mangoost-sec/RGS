@@ -1,12 +1,31 @@
 # RGS project status and decision log
 
-**Status:** Phases 0 and 1 implemented on `main` against `efb08a2` (RGS 1.1.0). The shipping desktop still uses egui/Glow. No alternate backend work started. See [SPEC.md](SPEC.md) for the current contract and [PLAN.md](PLAN.md) for verification commands.
+**Status:** The root workspace builds a single CPUI application, `rgs.exe`. See [SPEC.md](SPEC.md) and [PLAN.md](PLAN.md) for the current contract and release checks.
 
 ## Current baseline
 
 - [x] GUI-free `rgs-core` workspace member, ordered analysis and validated rendering for both targets. All 13 embedded rules compile; 12 enabled by default.
-- [x] egui Generator, Configuration, Test Pattern, Execution Log and Russian Help retained. Added stale-output protection, paged editing, visible configuration status, background file operations, close guard and bounded generation worker.
+- [x] CPUI Generator, Configuration, Test Pattern, Execution Log and Russian Help retained. Added stale-output protection, paged editing, visible configuration status, background file operations, close guard and bounded generation worker.
 - [x] Windows MSVC release build and native startup smoke check. Added `.github/workflows/windows.yml`; local validation is not a hosted CI result.
+
+### v1.2.0 — 2026-12-18
+
+- Audited all 13 presets and added boundary and classification tests.
+- Added the Templates workflow, including the two IP lookups, field detection, local dates, optional SIEM quoting, resizable query editor and persistent Delete control.
+- Added mangoost Windows version information and a CI check against the package version.
+
+### Consolidation — 2026-12-18
+
+- Promoted CPUI to the only desktop target, restored charcoal and green controls and removed the shield. The generator and rule editor now both use checkboxes.
+- Validation enforces slash escaping before compilation. Updated the URL, Windows Path, Linux Path, Process and Filename presets.
+- Windows x64 release: 43 tests passed (29 core, 14 desktop). Formatting, locked all-target Clippy with warnings denied, native startup and clean exit verified.
+
+### Historical PCRE and cpui update — 2026-12-15
+
+- Selected bundled static PCRE2 over unmaintained PCRE1. PCRE (Legacy) syntax guidance and engine differences are in [SPEC.md](SPEC.md). Both editors label the flavor and Help explains inline flags. Interpreter and callout budgets fail closed in samples and generation. Updated the Domain label expression and migrated saved copies without resetting suffixes.
+- cpui retains a stable validation row and highlights invalid names without prefixes. Added a draggable Regex grip, green positive-count chips and selectable scrolling log text. Harness coverage includes validation geometry, mouse resize, partial copy and the existing 10k batch workflow.
+- Both workspaces passed format checks, locked all-target Clippy with warnings denied, locked tests and release builds. Root: 51 passed (28 core, 23 desktop), one ignored timing probe. Standalone cpui: 12 passed.
+- Windows x64 MSVC: checked both release import tables; neither needs a PCRE or dynamic MSVC runtime DLL. Native high-DPI interaction and sustained full-log scrolling remain manual checks. The earlier workload timings below predate PCRE2.
 
 ### Verification record — 2026-12-14
 
@@ -61,19 +80,14 @@ Severity reflects likely analyst impact, not proof of an incident. No confirmed 
 - [x] **1A** Extract GUI-free `rgs-core` and host adapters.
 - [x] **1B** Extend unit, integration and golden coverage.
 - [x] **1C** Add revision-aware workers, size policy and egui baseline measurements.
-- [ ] **2A** Pin and build the local Windows prototype; review licensing/MSRV.
-- [ ] **2B** Implement representative editing, table, log and dialog slice.
-- [ ] **2C** Record Windows gate results and Go/No-Go.
-- [ ] **3A** If Go: port shell, theme and Generator.
-- [ ] **3B** If Go: port Configuration, Test Pattern and dialogs.
-- [ ] **3C** If Go: port log, Help and feedback; verify parity before retirement.
+- [x] **2–3** Adopt the pinned CPUI desktop and harness. Native QA continues in Phase 4.
 - [ ] **4A** Complete Windows stress, portability and dialect QA.
 - [ ] **4B** Automate locked release, packaging, notices and documentation.
 
 ## Architecture decision records
 
 - **ADR-01 — Core before UI (implemented).** `parser`, `generator` and `config` already avoid GUI imports. Extract rather than rewrite. Separate `checked`, path I/O, clock, logging and worker lifecycle; keep compiled rules and results revision-consistent. Cost: adapters and fixture migration. Benefit: a renderer decision cannot change matching semantics.
-- **ADR-02 — cpui (pending; no production switch).** CPU rendering may improve GL-constrained deployment. Existing egui interaction tests and editing workflows are assets. Phase 2 must show parity and measurable benefit. Record revision, environment, trial data, failed gates, owner and date here. No-Go keeps egui; no second permanent UI by default.
+- **ADR-02 — CPUI (accepted).** Keep one Windows application using the pinned CPUI revision and shared core. Preserve the previous palette and checkbox affordances.
 - **ADR-03 — Portable snapshots (accepted).** Explicit `--config` outranks the adjacent snapshot; embedded rules are fallback, not an automatic merge. Preserve legacy imports and propose opt-in, backed-up upgrades. No hidden per-user override. A new schema needs a compatibility plan for older strict readers.
 - **ADR-04 — Literal IoCs (implemented).** Templates are configuration, indicators are data. Require typed contexts, reject unsupported substitutions and preserve known-good output. Treat any legacy bare scalar change as a documented migration, not a transparent refactor.
 

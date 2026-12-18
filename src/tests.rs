@@ -198,3 +198,181 @@ fn invalid_regex_and_unchecked_categories() {
     assert!(h.app.output.stale);
     assert_eq!(original, h.app.output.text);
 }
+
+#[test]
+fn validation_keeps_editor_in_place_and_drag_changes_height() {
+    let mut h = make(1250, 780);
+    h.click(Role::Tab, "Configuration");
+    finish(&mut h);
+    let field = |h: &Harness<Rgs>| h.get(Role::MultilineTextInput, "Regex").rect();
+    let before = field(&h);
+    h.click(Role::MultilineTextInput, "Regex");
+    h.key(Key::SelectAll);
+    h.type_text("[");
+    h.frame();
+    assert_eq!(field(&h).y, before.y);
+    finish(&mut h);
+    assert_eq!(field(&h).y, before.y);
+    assert!(h.find(Role::Label, "! URL").is_none());
+    assert!(!h.app.rules[0].valid());
+    let x = before.x + before.w / 2.;
+    let y = before.y + before.h + 5.;
+    h.drag_at((x, y), (x, y + 40.));
+    h.frame();
+    assert!((field(&h).h - before.h - 40.).abs() < 1.);
+}
+
+#[test]
+fn log_drag_copies_only_selected_text() {
+    let mut h = make(1250, 780);
+    h.app.log.clear();
+    h.app.log.push("First log entry\nSecond log entry");
+    h.click(Role::Tab, "Execution Log");
+    h.frame();
+    let text = h.app.log.text().to_owned();
+    let rect = h.get(Role::Label, &text).rect();
+    h.drag_at((rect.x + 1., rect.y + 6.), (rect.x + 50., rect.y + 6.));
+    let copied = h.key(Key::Copy).clipboard.unwrap();
+    assert!(!copied.is_empty() && copied.len() < text.len() && text.contains(&copied));
+}
+
+#[test]
+fn rule_enablement_is_separate_from_generator_selection() {
+    let mut h = make(1250, 780);
+    finish(&mut h);
+    h.click(Role::CheckBox, "Include URL");
+    finish(&mut h);
+    assert!(!h.app.rules[0].selected.checked);
+    assert!(!h.app.dirty());
+    h.click(Role::Tab, "Configuration");
+    h.frame();
+    h.click(Role::CheckBox, "Enable URL");
+    finish(&mut h);
+    assert!(!h.app.rules[0].draft.enabled);
+    assert!(h.app.dirty());
+    h.click(Role::Tab, "Generator");
+    h.frame();
+    assert!(h.find(Role::CheckBox, "Include URL").is_none());
+}
+
+#[test]
+fn slash_error_prevents_save_until_fixed() {
+    let mut h = make(1250, 780);
+    let dir = tempfile::tempdir().unwrap();
+    h.app.path = dir.path().join("rules.toml");
+    h.click(Role::Tab, "Configuration");
+    finish(&mut h);
+    h.click(Role::MultilineTextInput, "Regex");
+    h.key(Key::SelectAll);
+    h.type_text(r"[\\/]");
+    finish(&mut h);
+    let message = h.app.rules[0].selected.compiled.error().unwrap();
+    assert!(message.contains("Unescaped '/'") && h.find(Role::Label, message).is_some());
+    h.click(Role::Button, "Save Config");
+    finish(&mut h);
+    assert!(!h.app.path.exists());
+    h.click(Role::MultilineTextInput, "Regex");
+    h.key(Key::SelectAll);
+    h.type_text(r"[\\\/]");
+    finish(&mut h);
+    h.click(Role::Button, "Save Config");
+    finish(&mut h);
+    assert_eq!(
+        config::load(&h.app.path).unwrap().rules[0].pattern,
+        r"[\\\/]"
+    );
+}
+
+#[test]
+fn fill_template_and_clear_values() {
+    let mut h = make(1250, 780);
+    h.click(Role::Tab, "Templates");
+    finish(&mut h);
+    for (name, value) in [("host", "workstation.example"), ("account", "test-user")] {
+        assert!(h.click(Role::Button, "Copy Query").clipboard.is_none());
+        h.click(Role::TextInput, &format!("Value for {name}"));
+        h.type_text(value);
+        h.frame();
+    }
+    assert!(!h.app.dirty());
+    capture(&h, "templates-fill");
+    assert_eq!(
+        h.click(Role::Button, "Copy Query").clipboard.as_deref(),
+        Some("dst.host = \"workstation.example\" and subject.account.name = \"test-user\"")
+    );
+    h.click(Role::Button, "Clear Values");
+    h.frame();
+    assert!(h.click(Role::Button, "Copy Query").clipboard.is_none());
+}
+
+#[test]
+fn edit_detect_and_persist_template_without_values() {
+    let mut h = make(760, 520);
+    let dir = tempfile::tempdir().unwrap();
+    h.app.path = dir.path().join("template.toml");
+    h.click(Role::Tab, "Templates");
+    finish(&mut h);
+    h.click(Role::Button, "New Template");
+    h.frame();
+    h.click(Role::MultilineTextInput, "Query template");
+    h.key(Key::SelectAll);
+    h.type_text("{{field}} = {{value:kuma}} AND day = '{{today}}'");
+    h.frame();
+    h.click(Role::Button, "Detect Fields");
+    h.frame();
+    assert!(h.app.dirty());
+    for (name, value) in [("field", "SourceHost"), ("value", "private.example")] {
+        h.click(Role::TextInput, &format!("Value for {name}"));
+        h.type_text(value);
+    }
+    h.frame();
+    capture(&h, "templates-edit");
+    h.click(Role::Button, "Save Config");
+    finish(&mut h);
+    assert!(!h.app.dirty());
+    let saved = config::load(&h.app.path).unwrap();
+    assert_eq!(saved.templates.last().unwrap().fields, ["field", "value"]);
+    assert!(
+        !std::fs::read_to_string(&h.app.path)
+            .unwrap()
+            .contains("private.example")
+    );
+    h.click(Role::RadioButton, "Fill");
+    h.frame();
+    let copied = h.click(Role::Button, "Copy Query").clipboard.unwrap();
+    assert!(copied.starts_with("SourceHost = 'private.example' AND day = '"));
+}
+
+#[test]
+fn template_grip_resizes_in_both_modes_and_delete_stays_visible() {
+    let mut h = make(1250, 780);
+    h.click(Role::Tab, "Templates");
+    finish(&mut h);
+    let editor = |h: &Harness<Rgs>| h.get(Role::MultilineTextInput, "Query template").rect();
+    for (mode, delta) in [("Fill", 60.), ("Edit", -40.)] {
+        h.click(Role::RadioButton, mode);
+        h.frame();
+        assert!(h.find(Role::Button, "Delete").is_some());
+        let before = editor(&h);
+        let x = before.x + before.w / 2.;
+        let y = before.y + before.h + 5.;
+        h.drag_at((x, y), (x, y + delta));
+        h.frame();
+        assert!((editor(&h).h - before.h - delta).abs() < 1.);
+        assert!(!h.app.dirty());
+    }
+    h.click(Role::RadioButton, "Fill");
+    h.frame();
+    h.click(Role::Button, "Delete");
+    h.frame();
+    assert!(!h.app.dirty());
+    h.click(Role::Button, "Delete template");
+    h.frame();
+    assert!(h.app.dirty());
+    h.app.templates = templates::Library::new(vec![]);
+    h.frame();
+    h.click(Role::Button, "Delete");
+    h.frame();
+    assert!(h.find(Role::Button, "Delete template").is_none());
+    assert!(h.find(Role::Button, "New Template").is_some());
+}

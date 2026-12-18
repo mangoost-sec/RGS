@@ -211,7 +211,7 @@ fn escape_like(value: &str) -> String {
     pattern
 }
 
-fn quote(target: Target, value: &str) -> String {
+pub(crate) fn quote(target: Target, value: &str) -> String {
     let delimiter = if target == Target::MaxPatrol {
         '"'
     } else {

@@ -2,12 +2,14 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_RULES: usize = 64;
 pub const MAX_CONFIG: u64 = 1024 * 1024;
-const PRESETS: &str = include_str!("../../../presets.toml");
+pub(crate) const PRESETS: &str = include_str!("../../../presets.toml");
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub rules: Vec<Rule>,
+    #[serde(default = "crate::templates::examples")]
+    pub templates: Vec<crate::templates::QueryTemplate>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -38,7 +40,19 @@ struct StoredRule {
 }
 
 impl From<StoredRule> for Rule {
-    fn from(rule: StoredRule) -> Self {
+    fn from(mut rule: StoredRule) -> Self {
+        // Only migrate the old extended-mode Domain prefix, not arbitrary
+        // fragments in custom rules. Preserve user edits to the TLD list.
+        const OLD_LABELS: &str = r"(?:[a-z0-9[\p{Cyrillic}&&\p{L}]](?:[a-z0-9\-[\p{Cyrillic}&&\p{L}]]{0,61}[a-z0-9[\p{Cyrillic}&&\p{L}]])?\.)+";
+        const PCRE_LABELS: &str = r"(?: (?:[a-z0-9]|(?=\p{Cyrillic})\p{L}) (?: (?:[a-z0-9-]|(?=\p{Cyrillic})\p{L}){0,61} (?:[a-z0-9]|(?=\p{Cyrillic})\p{L}) )? \. )+";
+        if let Some((header, body)) = rule.pattern.split_once('\n')
+            && header.trim_end() == "(?ix)^"
+            && body.starts_with(OLD_LABELS)
+        {
+            let start = header.len() + 1;
+            rule.pattern
+                .replace_range(start..start + OLD_LABELS.len(), PCRE_LABELS);
+        }
         Self {
             name: rule.name,
             enabled: rule.enabled,

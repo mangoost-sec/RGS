@@ -2,6 +2,8 @@
 mod config;
 mod generator;
 mod parser;
+mod pcre;
+pub mod templates;
 
 pub use config::{Config, MAX_CONFIG, MAX_RULES, Rule};
 pub use generator::{MAX_OUTPUT, Target};

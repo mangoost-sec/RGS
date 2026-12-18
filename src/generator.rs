@@ -1,4 +1,4 @@
-use super::{Icon, Rgs, Target, Ui, warning};
+use super::{Icon, Rgs, Target, Ui, navigation_theme, warning};
 use cpui::TableColumn;
 
 #[derive(Default)]
@@ -101,9 +101,11 @@ impl Document {
 impl Rgs {
     pub fn generator(&mut self, ui: &mut Ui) {
         ui.row().w_fill().gap(8).children(|ui| {
-            if ui.segmented(&mut self.target).children(|g| {
-                g.item(Target::MaxPatrol, "MaxPatrol SIEM");
-                g.item(Target::Kuma, "KUMA");
+            if ui.with_theme(navigation_theme(ui), |ui| {
+                ui.segmented(&mut self.target).children(|g| {
+                    g.item(Target::MaxPatrol, "MaxPatrol SIEM");
+                    g.item(Target::Kuma, "KUMA");
+                })
             }) {
                 self.changed();
             }
@@ -164,11 +166,31 @@ impl Rgs {
                     let name = entry.draft.display_name();
                     let short = name.chars().take(24).collect::<String>();
                     changed |= ui.key(entry.id, |ui| {
-                        ui.toggle(&mut entry.selected.checked, format!("{short}  {count}"))
-                            .small()
-                            .outline()
-                            .tooltip(entry.selected.compiled.error().unwrap_or(name))
-                            .changed()
+                        let mut theme = ui.theme();
+                        let (border, fill) = if count > 0 {
+                            theme.foreground = theme.success;
+                            (theme.accent, theme.surface.mix(theme.accent, 0.15))
+                        } else {
+                            theme.foreground = theme.muted_foreground;
+                            (theme.border, theme.surface)
+                        };
+                        ui.row()
+                            .rounded_md()
+                            .border(1, border)
+                            .bg(fill)
+                            .px(7)
+                            .py(4)
+                            .children(|ui| {
+                                ui.with_theme(theme, |ui| {
+                                    ui.checkbox(
+                                        &mut entry.selected.checked,
+                                        format!("{short}  {count}"),
+                                    )
+                                    .aria_label(format!("Include {name}"))
+                                    .tooltip(entry.selected.compiled.error().unwrap_or(name))
+                                    .changed()
+                                })
+                            })
                     });
                 }
             });

@@ -1,15 +1,19 @@
-use std::{borrow::Cow, collections::HashSet, fmt, sync::LazyLock};
+use std::{
+    borrow::Cow,
+    collections::HashSet,
+    fmt,
+    sync::{Arc, LazyLock},
+};
 
 use regex::Regex;
 use url::{Host, Url};
 
-use crate::config::Rule;
-
 use crate::{
     MAX_RULES,
+    config::Rule,
     generator::{Mapping, Target},
+    pcre::{Matcher, Pattern},
 };
-use std::sync::Arc;
 
 pub const MAX_INPUT: usize = 4 * 1024 * 1024;
 pub const MAX_LINE: usize = 16 * 1024;
@@ -18,7 +22,7 @@ const MAX_ROWS: usize = 50_000;
 #[derive(Clone)]
 pub struct CompiledRule {
     rule: Rule,
-    regex: Result<Arc<Regex>, String>,
+    regex: Result<Arc<Pattern>, String>,
     pub(crate) mp: Result<Mapping, String>,
     pub(crate) kuma: Result<Mapping, String>,
 }
@@ -29,7 +33,7 @@ impl CompiledRule {
     pub fn update(rule: Rule, previous: Option<&Self>) -> Self {
         let regex = match previous {
             Some(old) if rule.pattern == old.rule.pattern => old.regex.clone(),
-            _ => compile(&rule.pattern).map(Arc::new),
+            _ => Pattern::compile(&rule.pattern).map(Arc::new),
         };
         let mp = Mapping::parse(Target::MaxPatrol, &rule.mp_fields, &rule.mp_template);
         let kuma = Mapping::parse(Target::Kuma, &rule.kuma_fields, &rule.kuma_template);
@@ -47,10 +51,8 @@ impl CompiledRule {
         if sample.len() > MAX_LINE {
             return Err("Sample exceeds 16 KiB");
         }
-        self.regex
-            .as_ref()
-            .map(|r| r.is_match(sample))
-            .map_err(String::as_str)
+        let pattern = self.regex.as_ref().map_err(String::as_str)?;
+        Matcher::new()?.matches(pattern, sample)
     }
     pub fn error(&self) -> Option<&str> {
         self.regex
@@ -73,20 +75,6 @@ impl Selection {
             checked,
         }
     }
-}
-
-fn compile(pattern: &str) -> Result<Regex, String> {
-    if pattern.trim().is_empty() {
-        return Err("Regex is empty.".into());
-    }
-    if pattern.len() > 8192 {
-        return Err("Regex exceeds 8 KiB".into());
-    }
-    regex::RegexBuilder::new(pattern)
-        .size_limit(1024 * 1024)
-        .dfa_size_limit(256 * 1024)
-        .build()
-        .map_err(|error| error.to_string())
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -188,6 +176,7 @@ pub fn analyze(
             Some((index, entry.compiled.regex.as_ref().ok()?, HashSet::new()))
         })
         .collect();
+    let mut matcher = Matcher::new()?;
     let mut seen_lines = HashSet::new();
     let mut unchecked = Vec::new();
     for (index, original) in input
@@ -203,7 +192,7 @@ pub fn analyze(
         .enumerate()
     {
         result.raw += 1;
-        if index % 64 == 0 && cancelled() {
+        if cancelled() {
             return Err("Cancelled".into());
         }
         if result.raw > MAX_ROWS || original.len() > MAX_LINE {
@@ -246,9 +235,21 @@ pub fn analyze(
                 let index = *index;
                 // Prefer the full line within each rule. A broad regex such as `.*`
                 // keeps the URL itself rather than also adding a synthetic host.
-                let value = if regex.is_match(&normalized) {
+                let mut matches = |value: &str| {
+                    matcher.matches(regex, value).map_err(|error| {
+                        format!(
+                            "Line {}, rule #{} ({}): {error}",
+                            result.raw,
+                            index + 1,
+                            rules[index].compiled.rule.display_name()
+                        )
+                    })
+                };
+                let value = if matches(&normalized)? {
                     normalized.as_ref()
-                } else if let Some(host) = host.as_deref().filter(|host| regex.is_match(host)) {
+                } else if let Some(host) = host.as_deref()
+                    && matches(host)?
+                {
                     host
                 } else {
                     continue;
@@ -314,7 +315,10 @@ fn extract_url_host(value: &str) -> Option<String> {
     let authority = rest.split(['/', '?', '#']).next()?;
     // Don't let the URL parser repair missing authorities, whitespace, or backslashes in hosts.
     if authority.is_empty()
-        || authority.contains('\\')
+        || authority.starts_with('@')
+        || authority.matches('@').count() > 1
+        || authority.ends_with(':')
+        || rest.contains(['\\', '"', '<', '>'])
         || rest.chars().any(|ch| ch.is_control() || ch.is_whitespace())
     {
         return None;
@@ -324,7 +328,11 @@ fn extract_url_host(value: &str) -> Option<String> {
     match url.host()? {
         Host::Domain(name) if is_hostname(name) => Some(name.to_ascii_lowercase()),
         Host::Domain(_) => None,
-        Host::Ipv4(addr) => Some(addr.to_string()),
+        // Do not turn shorthand, octal or integer input into synthetic IPv4 IoCs.
+        Host::Ipv4(addr) => {
+            let host = authority.rsplit('@').next()?.split(':').next()?;
+            (host.parse() == Ok(addr)).then(|| addr.to_string())
+        }
         Host::Ipv6(addr) => Some(addr.to_string()),
     }
 }
@@ -492,7 +500,7 @@ mod tests {
                 entry.compiled.regex.is_ok(),
                 "{}: {:?}",
                 entry.compiled.rule.name,
-                entry.compiled.regex
+                entry.compiled.error()
             );
             assert_eq!(
                 entry.compiled.rule.enabled,
@@ -608,7 +616,7 @@ mod tests {
     }
 
     #[test]
-    fn extracts_hosts_for_supported_schemes_and_preserves_invalid_urls() {
+    fn extracts_hosts_for_supported_schemes_and_rejects_malformed_urls() {
         let rules = defaults();
         for scheme in ["HTTP", "https", "FTP", "ftps", "Ws", "wss"] {
             let url = format!("{scheme}://user:p%40ss@EXAMPLE.ORG:8080/x?at=@#fragment");
@@ -625,6 +633,13 @@ mod tests {
             Some("2001:db8::a")
         );
         for invalid in [
+            "http://example.org:wrong/path",
+            "http://example.org:/path",
+            "http://127.1/",
+            "https://010.0.0.1/",
+            "http://a@b@example.org/",
+            "https://bad-.example.org/",
+            "http://example.org:65536/",
             "http:///path",
             "http://user@/path",
             "http://[::xx]:80/",
@@ -636,12 +651,8 @@ mod tests {
             "mailto://name@example.org",
         ] {
             assert_eq!(extract_url_host(invalid), None, "{invalid}");
+            assert_eq!(analyze(invalid, &rules).matched(), 0, "{invalid}");
         }
-        let url = "http://example.org:wrong/path";
-        assert_eq!(
-            analyze(url, &rules).included[rule_index(&rules, "URL")],
-            [url]
-        );
     }
 
     #[test]
@@ -667,7 +678,7 @@ mod tests {
     fn domain_preset_accepts_listed_tlds_and_rejects_file_extensions_by_regex() {
         let rules = defaults();
         let domain = rule_index(&rules, "Domain");
-        let regex = rules[domain].compiled.regex.as_ref().unwrap();
+        let regex = &rules[domain].compiled;
         for (samples, matches) in [
             (
                 [
@@ -693,7 +704,7 @@ mod tests {
             ),
         ] {
             for sample in samples {
-                assert_eq!(regex.is_match(sample), matches, "{sample}");
+                assert_eq!(regex.test(sample).unwrap(), matches, "{sample}");
                 assert_eq!(
                     analyze(sample, &rules).counts[domain],
                     usize::from(matches),
@@ -789,7 +800,7 @@ mod tests {
     #[test]
     fn ip_regexes_validate_boundaries_and_standard_ipv6() {
         let rules = defaults();
-        let v4 = rules[1].compiled.regex.as_ref().unwrap();
+        let v4 = &rules[1].compiled;
         for candidate in [
             "0.0.0.0",
             "255.255.255.255",
@@ -798,12 +809,12 @@ mod tests {
             "1.256.2.3",
         ] {
             assert_eq!(
-                v4.is_match(candidate),
+                v4.test(candidate).unwrap(),
                 candidate.parse::<std::net::Ipv4Addr>().is_ok(),
                 "{candidate}"
             );
         }
-        let v6 = rules[2].compiled.regex.as_ref().unwrap();
+        let v6 = &rules[2].compiled;
         for candidate in [
             "::",
             "::A",
@@ -826,7 +837,7 @@ mod tests {
             "1:2:3:4:5:6::192.0.2.1",
         ] {
             assert_eq!(
-                v6.is_match(candidate),
+                v6.test(candidate).unwrap(),
                 candidate.parse::<std::net::Ipv6Addr>().is_ok(),
                 "{candidate}"
             );

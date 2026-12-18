@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use rgs_core::{Config, MAX_CONFIG, MAX_RULES};
+use rgs_core::{Config, MAX_CONFIG, MAX_RULES, templates::validate_templates};
 use std::io::Read;
 pub const FILE_NAME: &str = "rgs_config.toml";
 
@@ -21,10 +21,12 @@ pub fn load(path: &Path) -> Result<Config, Box<dyn std::error::Error>> {
     if config.rules.len() > MAX_RULES {
         return Err("Configuration exceeds 64 rules".into());
     }
+    validate_templates(&config.templates)?;
     Ok(config)
 }
 
 pub fn save(config: &Config, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    validate_templates(&config.templates)?;
     let text = toml::to_string_pretty(config)?;
     if text.len() as u64 > MAX_CONFIG || config.rules.len() > MAX_RULES {
         return Err("Configuration exceeds 1 MiB or 64 rules".into());
