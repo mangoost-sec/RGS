@@ -1,4 +1,4 @@
-name: Windows checks
+name: Проверки в Windows
 on: [push, pull_request]
 permissions:
   contents: read
@@ -6,19 +6,24 @@ jobs:
   verify:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v6
-      - name: Set up release toolchain
+      - name: Загрузка исходного кода
+        uses: actions/checkout@v6
+      - name: Установка инструментов сборки
         run: |
           rustup toolchain install 1.95.0 --profile minimal --component rustfmt,clippy
           rustup override set 1.95.0
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --workspace
-      - run: cargo build --locked --release
-      - name: Verify executable identity
+      - name: Проверка форматирования
+        run: cargo fmt --all -- --check
+      - name: Статический анализ кода
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Запуск тестов
+        run: cargo test --locked --workspace
+      - name: Сборка приложения
+        run: cargo build --locked --release
+      - name: Проверка метаданных rgs.exe
         run: |
           $version = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages | Where-Object name -eq 'request-generation-siem' | Select-Object -ExpandProperty version
           $info = (Get-Item target/release/rgs.exe).VersionInfo
           if ($info.CompanyName -cne 'mangoost' -or $info.OriginalFilename -ne 'rgs.exe' -or $info.FileVersion -ne $version -or $info.ProductVersion -ne $version) {
-            throw 'Windows version information does not match the release.'
+            throw 'Метаданные файла Windows не соответствуют выпуску.'
           }

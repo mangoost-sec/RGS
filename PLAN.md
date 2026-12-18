@@ -1,39 +1,53 @@
-# RGS engineering roadmap
+# План разработки RGS
 
-The core extraction and desktop consolidation are complete. Only the CPUI application is built as `rgs.exe`. See [PROGRESS.md](PROGRESS.md) for historical results and [SPEC.md](SPEC.md) for the current contract.
+[Главная](README.md) · [Журнал проекта](PROGRESS.md) · [Техническая спецификация](SPEC.md)
 
-## Phase 0 — Critical fixes (implemented)
+Ядро выделено в отдельную библиотеку. Проект собирает одно настольное приложение `rgs.exe` на CPUI.
 
-| Task | Delivered | Evidence |
+## Этап 0. Критические исправления — выполнено
+
+| Задача | Что изменилось | Как проверяли |
 |---|---|---|
-| 0A | `crates/rgs-core/src/generator.rs`: strict single-predicate grammar, both-target validation, operator-aware LIKE escaping and quoted-only legacy aliases. No unsafe compatibility mode. | `tests/pipeline.rs`, `tests/golden.rs` in core and original in-module goldens. |
-| 0B | `parser.rs`, `src/main.rs`, `src/logger.rs`: BOM and CR handling, punctuation warnings, separate host, deterministic membership, invalid-rule gate, accurate totals and bounded log. | Parser fixtures, mixed ending tests, disabled/invalid rule tests, retention test. |
-| 0C | `src/generator.rs`, `src/config.rs`, `src/main.rs`: stale-copy and exit guards, visible defaults, interactive file tasks, Save As recovery and relaunch hint. | Windows exclusive-lock, missing parent, corrupt TOML, Unicode Save As and worker revision tests. |
-| 0D | `src/main.rs`, core and `.github/workflows/windows.yml`: fallible embedded parsing, optional icon, regex and input/output budgets, Windows CI checks. | Embedded rule and icon tests, cancellation and limit cases. Remaining constant-regex, capture and label invariants do not unwrap user I/O. |
+| 0A | `crates/rgs-core/src/generator.rs`: один шаблон — одно условие. Проверка обеих SIEM, экранирование с учётом оператора LIKE. Устаревшие обозначения значений допустимы только в кавычках. Проверки нельзя отключить ради совместимости. | `tests/pipeline.rs`, `tests/golden.rs` в ядре и исходные эталонные примеры в модулях. |
+| 0B | `parser.rs`, `src/main.rs`, `src/logger.rs`: обработка BOM и CR, предупреждения о пунктуации, отдельное поле для узла, предсказуемый порядок, блокировка ошибочных правил, корректные счётчики и ограниченный журнал. | Примеры для анализатора, смешанные переводы строк, отключённые и ошибочные правила, очистка старых записей. |
+| 0C | `src/generator.rs`, `src/config.rs`, `src/main.rs`: защита от копирования устаревшего текста и потери изменений при выходе, индикация встроенных настроек, фоновые операции с файлами, восстановление через Save As и подсказка для перезапуска. | Монопольная блокировка файла в Windows, отсутствующая папка, повреждённый TOML, пути Unicode и проверка актуальности фоновых результатов. |
+| 0D | `src/main.rs`, ядро и `.github/workflows/windows.yml`: обработка ошибок чтения встроенных данных, необязательный значок, лимиты регулярных выражений, ввода и вывода, автоматические проверки в Windows. | Тесты правил и значка, отмены и предельных значений. Оставшиеся проверки инвариантов относятся к константным выражениям, группам захвата и формату подписей, а не к пользовательским файлам. |
 
-**Local DoD passed.** Independent SIEM version acceptance, disconnected-share behavior, native modal interaction and end-to-end clipboard QA remain release checks. No external service was queried for vendor validation.
+Локальные критерии выполнены. Совместимость с конкретными версиями SIEM, отключение сетевого ресурса, системные диалоги и обмен данными с другими приложениями требуют отдельных проверок. Внешние службы для проверки синтаксиса SIEM не использовались.
 
-## Phase 1 — Core extraction and tests (implemented)
+## Этап 1. Выделение ядра и тесты — выполнено
 
-- **1A:** `Cargo.toml` and `Cargo.lock` define a workspace with `crates/rgs-core` and the existing desktop binary. The pure crate owns schema, compiled rules, selection data, analysis and rendering. Rendering uses the analysis snapshot. CLI paths and persistence stay in the host. `cargo tree --locked -p rgs-core` confirms isolation.
-- **1B:** `crates/rgs-core/tests/fixtures` stores exact PDQL and KUMA predicates. `golden.rs` exercises all mappings, using a restricted Raw pattern for its distinct sample. `pipeline.rs` covers invalid contexts, control characters, aliases, limits and config round trips. UI tests drive the real worker, waiting deterministically without a production synchronous shortcut.
-- **1C:** `src/engine.rs` and `src/generator.rs` provide debounce, bounded pending work, revision checks, cancellation and UTF-8 output paging. Bounded appends reject oversized filters. Reuse compiled rules rather than retaining a second cache of matches. Query chunking is deferred until SIEM owners provide verified limits; display pages do not alter query semantics.
+- **1A.** `Cargo.toml` и `Cargo.lock` описывают рабочую область с библиотекой `crates/rgs-core` и настольным приложением. Ядро хранит схему, скомпилированные правила и выбор категорий, выполняет анализ и строит фильтр по тому же снимку данных. Параметры запуска и файлы остаются в приложении. Независимость ядра проверяется командой `cargo tree --locked -p rgs-core`.
+- **1B.** В `crates/rgs-core/tests/fixtures` хранятся эталонные условия для PDQL и KUMA. `golden.rs` проверяет все правила, ограничивая Raw отдельным примером. `pipeline.rs` проверяет недопустимые подстановки, управляющие символы, старые обозначения, ограничения, сохранение и повторное чтение настроек. Тесты интерфейса дожидаются завершения настоящей фоновой задачи без подмены её синхронной реализацией.
+- **1C.** `src/engine.rs` и `src/generator.rs` реализуют задержку после ввода, ограничение очереди, проверку актуальности, отмену и разбиение текста UTF-8 на страницы. Размер фильтра проверяется при каждом добавлении текста. Повторно используются скомпилированные выражения, а не отдельный кеш совпадений. Страницы не меняют смысл запроса. Автоматическое деление на запросы отложено до подтверждения лимитов SIEM.
+- **1D.** PCRE2 подключена статически для поддержки правил в стиле PCRE (Legacy). Внутренние выражения отделены от пользовательских. Проверяются все 13 правил, старые настройки Domain, оба эталонных фильтра, проверки окружения, обратные ссылки и прерывание слишком долгого поиска с якорями и без них (`tests/pcre.rs`). В таблице импорта PE не должно быть неожиданных зависимостей от DLL PCRE или CRT.
 
-- **1D (implemented):** Statically link PCRE2 for PCRE (Legacy)-style rules. Keep helpers separate. Verify all 13 presets, previous Domain configs, both output goldens, lookarounds, backreferences and bounded failure on anchored and unanchored patterns (`tests/pcre.rs`). Inspect the release PE import table for unexpected PCRE/CRT DLLs.
+## Этапы 2 и 3. Переход на CPUI — выполнено
 
-## Phases 2 and 3 — CPUI migration (implemented)
+Отдельный прототип стал основным приложением. В `Cargo.toml` для программы и тестов интерфейса закреплена одна ревизия CPUI. На тёмно-сером фоне зелёные флажки показывают, какие правила включены постоянно и какие категории выбраны на время сеанса. Экранирование `/` проверяется на образцах PCRE и при сохранении конфигурации.
 
-The standalone trial has been promoted into the root binary. `Cargo.toml` pins the same CPUI revision for the host and UI test harness. The charcoal theme and green checkboxes distinguish persistent enablement from session selection. Test slash escaping in both PCRE samples and configuration saves. Native interaction and release qualification are tracked below.
+## Этап 4. Надёжность и выпуск
 
-## Phase 4 — Hardening and release
+### 4A. Ручная проверка в Windows 10 и 11 x64
 
-**4A — Windows 10/11 x64 manual checklist** (selected backend):
+- [ ] Запустить программу без сети и прав администратора. Проверить папку на съёмном носителе, Program Files, сетевую папку только для чтения, запрет замены файла, явный путь Unicode, повреждённые и устаревшие настройки. Сбросить настройки, перезапустить и проверить исходные файлы.
+- [ ] Проверить размеры 760 × 520 и 1250 × 780, разные DPI, RDP, клавиатурную навигацию, ввод на русском и английском, IME, занятый буфер обмена, копирование списка, ручное редактирование, подтверждение закрытия и справку.
+- [ ] Прогнать наборы из 1 000, 10 000 и 50 000 строк: смешанные, уникальные, с повторами, невыбранными категориями, ошибками и длинными строками. Сменить SIEM во время обработки, отменить задачу и повторить 20 раз. Проверить счётчики, объём журнала, стабильность хешей, освобождение памяти и полноту результата либо явное сообщение об отказе.
+- [ ] Проверить типовые условия и граничные значения на синтетических данных в согласованных версиях SIEM. Записать ожидаемые совпадения и ограничения каждой версии.
 
-- [ ] Offline standard user, writable USB-style folder, Program Files/read-only share, denied replacement, explicit Unicode config path, malformed and legacy configs; reset, restart and verify original files.
-- [ ] Check 760×520 and 1250×780, DPI matrix, RDP, keyboard navigation, RU/EN input, IME, clipboard contention, copy list, manual edits, close prompts and Help.
-- [ ] Run 1k/10k/50k mixed, all-unique, duplicate-heavy, unchecked, malformed and long-line inputs. Change target mid-run, cancel and repeat 20 cycles. Verify counts, bounded logs, deterministic hashes, memory recovery and chunk coverage or explicit refusal.
-- [ ] Validate representative predicates and edge literals on approved SIEM versions with synthetic data; record version-specific limits and expected matches.
+### 4B. Автоматическая проверка и упаковка
 
-**4B — CI and packaging.** Maintain Windows MSVC workflow under `.github/workflows/`; run `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace`, `cargo build --locked --release`. Benchmark stripping, thin/fat LTO, codegen units and size vs speed; don't adopt `panic = "abort"` without a failure-reporting decision. Inspect `target\release\rgs.exe` with `dumpbin /headers`, `dumpbin /dependents` and Windows SDK `mt.exe` resource inspection. Verify x64 GUI subsystem, CRT, manifest/DPI, icons, no console and visible startup failures. Package only executable and required legal material, publish checksum, update `README.md` and embedded Help with config precedence, compatibility, shortcuts, limitations and build commands.
+В [сценарии GitHub Actions](.github/workflows/windows.yml) на Windows с MSVC выполняются:
 
-**DoD:** CI green, signed QA evidence and approved dialect policy, reproducible locked build, clean-machine smoke test and rollback artifact. No shipping dependency on the local cpui checkout.
+```powershell
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+cargo build --locked --release
+```
+
+Дополнительно сверяются метаданные `rgs.exe` и версия пакета. До изменения профиля сборки нужно измерить влияние удаления символов, режимов LTO и числа единиц генерации кода на размер и скорость. Не включать `panic = "abort"`, пока не решено, как сообщать о сбоях.
+
+Для проверки `target\release\rgs.exe` использовать `dumpbin /headers`, `dumpbin /dependents` и `mt.exe` из Windows SDK. Проверить подсистему графических приложений x64, CRT, манифест и DPI, значки, отсутствие консоли и видимость ошибок запуска. В архив включать только файлы поставки, документацию и обязательные уведомления. Публиковать контрольные суммы. В README и справке поддерживать актуальные сведения о приоритете настроек, совместимости, сочетаниях клавиш, ограничениях и сборке.
+
+**Критерии готовности:** успешные автоматические проверки, подтверждённые результаты ручного тестирования, согласованные правила для диалектов SIEM, воспроизводимая сборка с закреплёнными зависимостями, проверка запуска на чистой системе и наличие предыдущей версии для отката. Локальная копия исходников CPUI для поставки не нужна.

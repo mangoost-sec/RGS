@@ -48,8 +48,8 @@ kuma_template = "{field} IN ({list})"
 [[rules]]
 name = "IPv6"
 enabled = true
-# Eight hex groups, or a :: that replaces one or more groups. The dotted
-# decimal tail occupies two groups; zone identifiers are not part of an address.
+# Восемь шестнадцатеричных групп. Пропуск :: заменяет одну или несколько групп.
+# IPv4 в конце занимает две группы. Идентификатор зоны не входит в адрес.
 pattern = '''
 (?ix)\A(?:
     (?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}
@@ -165,7 +165,7 @@ kuma_template = "{field} IN ({list})"
 [[rules]]
 name = "Domain"
 enabled = true
-# Recognize common TLDs and IDNs without treating file extensions as domains.
+# Учитываем распространённые доменные зоны и IDN, исключая расширения файлов.
 pattern = '''
 (?ix)\A(?=.{1,253}\.?\z)
 (?: [\p{L}\p{N}] (?: [\p{L}\p{N}\p{M}-]{0,61} [\p{L}\p{N}\p{M}] )? \. )+

@@ -2,64 +2,114 @@
   <img src="assets/icon.png" width="48" alt=""><br>
   RequestGenerationSiem (RGS)
 </h1>
+<p align="center"><strong>Русский</strong> · <a href="README.en.md">English</a></p>
 
-RGS is a portable Windows x64 GUI that turns indicators of compromise (IoCs) into editable `WHERE` filters for **MaxPatrol SIEM (PDQL)** and **Kaspersky KUMA (ClickHouse SQL)**. It runs locally and needs no installation.
+**RGS** превращает список индикаторов компрометации (IoC) в условие для `WHERE` в **MaxPatrol SIEM (PDQL)** или **Kaspersky KUMA (ClickHouse SQL)**. Если запрос уже написан, сохраните его как шаблон и подставляйте только нужные значения.
 
-## Features
+Программа работает локально на Windows x64, не требует установки и не отправляет запросы в SIEM.
 
-- Every enabled regex rule evaluates independently. The built-in `Domain` rule uses a list of common TLDs plus punycode and Cyrillic IDNs, so names like `svchost.exe` and `archive.zip` aren't treated as domains.
-- RGS refangs and deduplicates input automatically. A full URL and its extracted domain or IP can contribute to the same filter.
-- Use the built-in rules or save a portable `rgs_config.toml` beside `rgs.exe`. Click **Help** for built-in help in Russian.
+**[Скачать rgs.exe](https://github.com/mangoost-sec/RGS/releases/latest/download/rgs.exe)** · [Архив, контрольные суммы и описание выпуска](https://github.com/mangoost-sec/RGS/releases/latest)
 
-## Quick start
+## Как получить фильтр
 
-1. Download and run **`rgs.exe`** from [Releases](https://github.com/mangoost-sec/RGS/releases/latest).
-2. In **Generator**, paste one indicator per line, choose a SIEM, select the categories you want, and click **Generate**. Edit or copy the output. **Not Included / Unmatched** explains why input lines were skipped.
-3. In **Configuration**, edit rules, regexes, fields, and templates. Use **Test Pattern** to check an input directly against a regex, or **Reset Defaults** to switch to the current built-in rules.
-4. Open **Execution Log** to see generation totals and configuration errors.
+1. Запустите `rgs.exe`. На вкладке **Generator** выберите MaxPatrol SIEM или KUMA.
+2. Вставьте индикаторы по одному на строку. Например:
 
-Generator rule mappings use `{field}` for a field name (comma-separated fields are joined with `OR`), `{val}` for one value without automatic quotes (write `"{val}"` or `'%{val}%'` in the template), and `{list}` for a comma-separated list of quoted values.
+   ```text
+   192[.]0[.]2[.]1
+   192.0.2.1
+   hxxps://example[.]org/report
+   ```
 
-**Configuration → Enabled** determines which rules run and is saved with the configuration. The **Generator** checkboxes only control which matches go into the current filter. A green border indicates matches, not selection.
+3. Отметьте нужные категории и нажмите **Generate**. Результат можно редактировать. Кнопка **Copy** копирует всё условие без ключевого слова `WHERE`.
+4. В разделе **Not Included / Unmatched** проверьте, какие строки не вошли в фильтр и почему. На вкладке **Execution Log** видны итоги обработки и ошибки конфигурации.
 
-## Templates
+В этом примере RGS восстановит точки и схему `https`, уберёт повтор IP-адреса и проверит как полный URL, так и домен `example.org`. Правила работают независимо: одна строка может дать несколько совпадений.
 
-Select **Templates → New Template** or choose an example and switch to **Edit**. Name the query and paste your own text, for example:
+**Два вида флажков.** В **Configuration → Enabled** вы включаете правило для распознавания. Эта настройка сохраняется в файле. На вкладке **Generator** вы выбираете, какие из найденных совпадений включить в текущий фильтр. Зелёная рамка означает, что есть совпадения, а не то, что категория выбрана.
 
-```text
-{{field}} = {{value:kuma}} AND day = '{{today}}'
+## Шаблоны запросов
+
+Для поиска имени компьютера по IP откройте **Templates**, выберите **ip2host - MP** или **ip2host - Kuma** и в режиме **Fill** введите адрес в поле `IP`. RGS подставит его во все части запроса. Проверьте результат в **Preview** и нажмите **Copy Query**.
+
+### Как создать свой шаблон
+
+1. Нажмите **New Template** или откройте существующий шаблон в режиме **Edit**.
+2. Укажите название и вставьте текст в **Query template**. Например, для KUMA:
+
+   ```sql
+   {{field}} = {{value:kuma}} AND day = '{{today}}'
+   ```
+
+3. Нажмите **Detect Fields**. Для каждой уникальной переменной появится одно поле в порядке первого упоминания. Можно и вручную задать число полей (**Fields**, от 0 до 32), назвать их и добавить переменные кнопкой **Insert**.
+4. В режиме **Fill** введите `SourceHost` и `workstation.example`. Например, 18 декабря 2026 года результат будет таким: `SourceHost = 'workstation.example' AND day = '2026-12-18'`. Дата берётся с вашего компьютера.
+
+| Переменная | Что подставляет RGS |
+|---|---|
+| `{{name}}` | Текст без изменений. Используйте для проверенного имени поля или выражения. |
+| `{{name:mp}}` | Строку в двойных кавычках с экранированием для MaxPatrol. |
+| `{{name:kuma}}` | Строку в одинарных кавычках с экранированием для KUMA. |
+| `{{today}}`, `{{yesterday}}` | Сегодняшнюю или вчерашнюю дату в формате `ГГГГ-ММ-ДД`. |
+| `{{now}}` | Местные дату и время в формате `ГГГГ-ММ-ДД ЧЧ:ММ:СС`. |
+
+Значения не обрабатываются повторно как шаблон. **Save Config** сохраняет правила и шаблоны, но не введённые значения. При переключении шаблона поля ввода очищаются.
+
+Чтобы изменить высоту редактора, потяните за полоску под **Query template** в режиме **Fill** или **Edit**. Кнопка **Delete** всегда видна, требует подтверждения и недоступна, если шаблонов нет.
+
+## Правила распознавания
+
+На вкладке **Configuration** можно менять регулярные выражения, поля поиска и условия для обеих SIEM. Встроенные правила рассчитаны на распространённые форматы индикаторов. Например:
+
+- **Process** распознаёт имена вида `svchost.exe` и `updater.scr` без пути. **Filename** использует список расширений документов, архивов, библиотек и скриптов.
+- **Domain** учитывает распространённые доменные зоны, кириллические имена и Punycode. Неоднозначные имена вроде `archive.zip` по умолчанию считаются файлами.
+- **Windows Path** распознаёт абсолютные пути с буквой диска и сетевые пути UNC. **Linux Path** распознаёт пути, начинающиеся с одиночного `/`.
+- **Raw** совпадает с любой непустой строкой. Отключите его, если хотите видеть нераспознанные строки.
+
+### Регулярные выражения PCRE (Legacy)
+
+Вводите само выражение без разделителей `/…/g`. Флаги указывайте внутри выражения, например `(?i)`. Перед компиляцией в PCRE2 RGS проверяет экранирование `/`, в том числе внутри символьных классов. Для прямой косой черты пишите `\/`. Для обоих разделителей пути подходит `[\\\/]`, а `[\\/]` приведёт к ошибке. Проверить образец до сохранения можно в **Test Pattern**.
+
+### Условия для генератора
+
+Не путайте переменные шаблонов запросов `{{…}}` с подстановками в правилах генератора `{…}`. Для каждого включённого правила нужны корректное выражение и по одному условию для обеих SIEM.
+
+| Тип условия | MaxPatrol SIEM | KUMA |
+|---|---|---|
+| Одно значение | `{field} contains "{val}"` | `{field} ILIKE '%{val}%'` |
+| Список | `{field} in [{list}]` | `{field} IN ({list})` |
+
+`{field}` — имя поля. Если указать несколько полей через запятую, условия объединятся через `OR`. Для `{val}` кавычки ставятся в самом условии. Для `{list}` RGS заключает в кавычки каждый элемент. Произвольные выражения и одиночные значения без кавычек не допускаются.
+
+## Конфигурация и обновление
+
+По умолчанию RGS ищет `rgs_config.toml` рядом с `rgs.exe`. Без файла программа работает со встроенными настройками. Чтобы открыть другой файл, укажите путь при запуске:
+
+```powershell
+.\rgs.exe --config "C:\path\rules.toml"
 ```
 
-**Detect Fields** creates one input per distinct variable in order of appearance. Alternatively, set **Fields** to 0–32, name the inputs and use **Insert** to append variables. Use **Fill** to enter values and **Copy Query** to copy the preview. With `SourceHost` and `workstation.example` the example becomes `SourceHost = 'workstation.example' AND day = 'YYYY-MM-DD'` with the actual local date.
+Внешняя конфигурация заменяет встроенные правила, а не дополняет их. Если раздела шаблонов нет, RGS загрузит четыре примера. Перед обновлением сделайте резервную копию файла. Чтобы перенести новые правила выборочно, сравните его с [presets.toml](presets.toml).
 
-- `{{name}}` substitutes raw text, suitable for a trusted field name or expression. `{{name:mp}}` and `{{name:kuma}}` quote and escape a string literal, including the surrounding quotes. Repeated names use one input. Values are not reinterpreted as template syntax.
-- `{{today}}`, `{{yesterday}}` and `{{now}}` are automatic local dates (`YYYY-MM-DD`) or a timestamp (`YYYY-MM-DD HH:MM:SS`).
-- **Save Config** saves both rules and template definitions, never entered values. Switching templates clears the current values. Configs without a templates section open with four examples, including **ip2host - MP** and **ip2host - Kuma**. **Reset Defaults** resets both rules and templates.
+**Reset Defaults** сбрасывает и правила, и шаблоны в редакторе. Файл изменится только после сохранения. Если папка доступна только для чтения, используйте **Save As...** и при следующем запуске передайте новый путь через `--config`.
 
-Drag the handle below **Query template** to resize it in either Fill or Edit mode. **Delete** asks for confirmation and is disabled when the library is empty.
+## Большие списки
 
-### Indicator scope
+Генерация выполняется в фоновом режиме. Кнопки **Previous** и **Next** переключают страницы большого фильтра, но **Copy** копирует его целиком. Страницы не являются отдельными запросами. Если результат превышает 8 МиБ или ограничение конкретной SIEM, разделите исходные индикаторы на несколько групп.
 
-The rules recognize common indicator forms, not every syntactically possible file, mailbox or domain. Process means a bare `.exe` or `.scr` name. Filename uses an extension list, including documents and archives; Domain uses selected suffixes and punycode. Windows Path handles absolute drive and UNC paths, and Linux Path starts with a single `/`. Raw intentionally matches everything when enabled. Disable Raw to see unrecognized lines.
+## Сборка из исходного кода
 
-### PCRE (Legacy) patterns
-
-Enter the pattern body without `/…/g`. Use inline flags such as `(?i)`. RGS enforces slash-delimiter escaping before compiling with PCRE2: write `\/` for a literal `/`, even inside a character class. For example, `[\\\/]` matches either kind of path separator; `[\\/]` is rejected. In older snapshots, correct bare slashes in the editor or use **Reset Defaults** if you don't need custom rules. Check the result with **Test Pattern** before saving.
-
-## Build from source
-
-On Windows x64 with Rust 1.95.0/MSVC, Git and the Windows SDK installed (Cargo fetches the pinned CPUI revision):
+Для Windows x64 нужны Rust 1.95.0 с инструментами MSVC, компилятор C из Visual Studio Build Tools, Windows SDK и Git. Cargo загрузит зафиксированную в проекте версию CPUI.
 
 ```powershell
 cargo build --locked --release
 ```
 
-The executable is `target\release\rgs.exe`.
+Готовый файл: `target\release\rgs.exe`.
 
-## Configuration and large batches
+## Документация
 
-Run `rgs.exe --config "C:\path\rules.toml"` to choose another snapshot. A valid snapshot replaces the embedded rules. **Reset Defaults** changes the editor only; save explicitly. In a read-only folder use **Save As...**, then reopen with `--config`.
+- [Техническая спецификация](SPEC.md) — синтаксис правил, экранирование и ограничения.
+- [План разработки](PLAN.md) — этапы и проверки перед выпуском.
+- [Журнал проекта](PROGRESS.md) — принятые решения, результаты тестов и открытые вопросы.
 
-Enabled rules must have a valid regex and both target mappings. Use one predicate per template: MP `contains "{val}"` or `in [{list}]`, KUMA `ILIKE '%{val}%'` or `IN ({list})`, each preceded by `{field} `. Bare values and arbitrary expressions are rejected. See [SPEC.md](SPEC.md) for supported comparisons, aliases and limits.
-
-Generation runs locally in the background. For large filters **Previous** and **Next** navigate editable pages; the **Copy** button copies the entire predicate. These pages are not independent queries. Split input manually if the 8 MiB local output cap or a smaller SIEM limit is reached.
+Краткая справка на русском языке доступна в самой программе по кнопке **Help**.
